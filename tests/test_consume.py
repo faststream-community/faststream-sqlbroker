@@ -1566,19 +1566,8 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             assert as_datetime(result["created_at"]) < datetime.now(
                 tz=timezone.utc
             ).replace(tzinfo=None)
-            assert as_datetime(
-                result["first_attempt_at"]
-            ) < datetime.now(  # TODO: faststream/issues/3000
-                tz=timezone.utc
-            ).replace(tzinfo=None)
-            assert as_datetime(result["first_attempt_at"]) > as_datetime(
-                result["created_at"]
-            )
-            assert as_datetime(
-                result["last_attempt_at"]
-            ) == as_datetime(  # TODO: faststream/issues/3000
-                result["first_attempt_at"]
-            )
+            assert result["first_attempt_at"] == None
+            assert result["last_attempt_at"] == None
             assert as_datetime(result["next_attempt_at"]) <= as_datetime(
                 datetime.now(tz=timezone.utc).replace(tzinfo=None)
             )

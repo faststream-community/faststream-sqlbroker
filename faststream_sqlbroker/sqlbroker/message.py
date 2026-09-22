@@ -75,7 +75,6 @@ class SqlBrokerInnerMessage:
         self._requeue_from_fetched()
 
     def requeue_from_attempted(self) -> None:
-        # TODO: https://github.com/ag2ai/faststream/issues/3000
         self._requeue_from_attempted()
 
     def _update_state_if_not_set(
@@ -120,12 +119,9 @@ class SqlBrokerInnerMessage:
         self.acquired_at = None
 
     def _requeue_from_attempted(self) -> None:
-        self.state = SqlBrokerMessageState.PENDING
+        if not self._state_set:
+            self.state = SqlBrokerMessageState.PENDING
         self._state_set = True
-        self.attempts_count -= 1  # TODO: faststream/issues/3000
-        self.next_attempt_at = datetime.now(tz=timezone.utc).replace(
-            tzinfo=None
-        )  # TODO: faststream/issues/3000
         self.acquired_at = None
 
     def _record_attempt(self) -> None:

@@ -1,15 +1,14 @@
 import asyncio
-import contextlib
 import copy
 import logging
 import time
 from collections.abc import (
-    AsyncGenerator,
     AsyncIterator,
+    Callable,
     Coroutine,
     Iterable,
 )
-from contextlib import asynccontextmanager, suppress
+from contextlib import suppress
 from dataclasses import dataclass, field
 from math import ceil
 from typing import TYPE_CHECKING, Any, Optional, TypeVar, cast
@@ -180,19 +179,6 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
         except Exception:  # nosec B110
             pass
 
-    @asynccontextmanager
-    async def _task_context(
-        self,
-        coro: Coroutine[Any, Any, _CoroutineReturnType],
-    ) -> AsyncGenerator[asyncio.Task[_CoroutineReturnType], None]:
-        task = asyncio.create_task(coro)
-        try:
-            yield task
-        finally:
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
-
     @property
     def _available_fetch_capacity(self) -> int:
         return min(
@@ -285,7 +271,8 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
     async def _worker_loop(self) -> None:
         while True:
             message, _ = await self._wait_until_stop_event(
-                self._pending_consume_queue.get()
+                self._pending_consume_queue.get(),
+                on_cancelled_result=self._requeue_fetched_message,
             )
             if not message:
                 break
@@ -437,45 +424,54 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
                 message = self._pending_consume_queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
-            message.requeue_from_fetched()
-            self._not_processed_count -= 1
-            self._buffer_for_flush(message)
-            self._pending_consume_queue.task_done()
+            self._requeue_fetched_message(message)
+
+    def _requeue_fetched_message(self, message: SqlBrokerInnerMessage) -> None:
+        message.requeue_from_fetched()
+        self._not_processed_count -= 1
+        self._buffer_for_flush(message)
+        self._pending_consume_queue.task_done()
 
     async def _wait_until_stop_event(
         self,
         awaitable: asyncio.Task[_CoroutineReturnType]
         | Coroutine[Any, Any, _CoroutineReturnType],
         timeout: float | None = None,
+        *,
+        on_cancelled_result: Callable[[_CoroutineReturnType], None] | None = None,
     ) -> tuple[_CoroutineReturnType | None, bool]:
         match awaitable:
             case asyncio.Task():
-                coro_task: asyncio.Task[_CoroutineReturnType] = awaitable
+                operation_task: asyncio.Task[_CoroutineReturnType] = awaitable
             case Coroutine():
-                coro_task = asyncio.create_task(awaitable)
+                operation_task = asyncio.create_task(awaitable)
 
-        done, _ = await asyncio.wait(
-            [coro_task, self._stop_task],
-            timeout=timeout,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
+        try:
+            done, _ = await asyncio.wait(
+                [operation_task, self._stop_task],
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
 
-        if not done:
-            coro_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await coro_task
-            return None, self._stop_event.is_set()
+            if operation_task in done:
+                return operation_task.result(), self._stop_event.is_set()
 
-        if coro_task in done:
-            return (await coro_task, self._stop_event.is_set())
+            operation_task.cancel()
+            await asyncio.gather(operation_task, return_exceptions=True)
+            if operation_task.cancelled():
+                return None, self._stop_event.is_set()
+            return operation_task.result(), self._stop_event.is_set()
 
-        if self._stop_task in done:
-            coro_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await coro_task
-            return None, True
-
-        raise ValueError
+        except asyncio.CancelledError:
+            operation_task.cancel()
+            await asyncio.gather(operation_task, return_exceptions=True)
+            if (
+                on_cancelled_result is not None
+                and not operation_task.cancelled()
+                and operation_task.exception() is None
+            ):
+                on_cancelled_result(operation_task.result())
+            raise
 
     async def _sleep_until_stop_event(self, timeout: float) -> None:
         with suppress(asyncio.TimeoutError):
@@ -697,6 +693,8 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
                     else:
                         interval = self._minimum_interval
 
+            interval = max(self._minimum_interval, interval)
+
             self.next_fetch_at = completed_at + interval
 
 
@@ -730,26 +728,21 @@ class SqlBrokerBatchSubscriber(SqlBrokerSubscriber):
 
     @property
     @override
-    def _pending_targets(self) -> tuple[int, int]:
-        low, high = super()._refill_threshold_and_target
-        return max(low, self._batch_max_records - 1), max(high, self._batch_max_records)
+    def _refill_threshold_and_target(self) -> tuple[int, int]:
+        threshold, target = super()._refill_threshold_and_target
+        return max(threshold, self._batch_max_records - 1), max(target, self._batch_max_records)
 
     async def _gather_message(
         self, batch: list[SqlBrokerInnerMessage], timeout: float | None = None
     ) -> bool:
-        async with self._task_context(self._pending_consume_queue.get()) as task:
-            try:
-                message, stopped = await self._wait_until_stop_event(
-                    task, timeout=timeout
-                )
-            except asyncio.CancelledError:
-                # The getter may already have removed a message when its waiter is cancelled.
-                if task.done() and not task.cancelled():
-                    batch.append(task.result())
-                raise
-            if message:
-                batch.append(message)
-            return stopped
+        message, stopped = await self._wait_until_stop_event(
+            self._pending_consume_queue.get(),
+            timeout=timeout,
+            on_cancelled_result=batch.append,
+        )
+        if message:
+            batch.append(message)
+        return stopped
 
     async def _gather_batch(self) -> list[SqlBrokerInnerMessage]:
         batch: list[SqlBrokerInnerMessage] = []
@@ -777,11 +770,7 @@ class SqlBrokerBatchSubscriber(SqlBrokerSubscriber):
 
     def _requeue_batch(self, batch: list[SqlBrokerInnerMessage]) -> None:
         while batch:
-            message = batch.pop()
-            message.requeue_from_fetched()
-            self._not_processed_count -= 1
-            self._buffer_for_flush(message)
-            self._pending_consume_queue.task_done()
+            self._requeue_fetched_message(batch.pop())
 
     @override
     async def _worker_loop(self) -> None:
