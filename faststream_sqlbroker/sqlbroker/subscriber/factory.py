@@ -25,7 +25,7 @@ def create_subscriber(
     retry_strategy: "RetryStrategyProto | None",
     max_fetch_interval: float,
     min_fetch_interval: float,
-    fetch_batch_size: int,
+    fetch_size: int,
     max_not_processed_factor: float,
     max_not_persisted_factor: float,
     flush_interval: float,
@@ -46,7 +46,7 @@ def create_subscriber(
         retry_strategy=retry_strategy,
         max_fetch_interval=max_fetch_interval,
         min_fetch_interval=min_fetch_interval,
-        fetch_batch_size=fetch_batch_size,
+        fetch_size=fetch_size,
         max_not_processed_factor=max_not_processed_factor,
         max_not_persisted_factor=max_not_persisted_factor,
         flush_interval=flush_interval,
@@ -55,7 +55,7 @@ def create_subscriber(
         max_deliveries=max_deliveries,
         batch=batch,
         batch_max_records=(
-            batch_max_records if batch_max_records is not None else fetch_batch_size
+            batch_max_records if batch_max_records is not None else fetch_size
         ),
         batch_max_accumulation_timeout_factor=batch_max_accumulation_timeout_factor,
         _batch_max_records_explicit=batch_max_records is not None,

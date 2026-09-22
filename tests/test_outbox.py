@@ -162,7 +162,7 @@ async def test_kafka_outbox(
         queues=[sql_queue],
         max_fetch_interval=1,
         min_fetch_interval=0,
-        fetch_batch_size=10,
+        fetch_size=10,
         flush_interval=3,
     )
     received: dict[str, str] | None = None

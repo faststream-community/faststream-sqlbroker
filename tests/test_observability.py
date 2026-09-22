@@ -146,7 +146,7 @@ async def test_running_consuming_broker_updates_state_metrics(
         max_workers=1,
         max_fetch_interval=0.01,
         min_fetch_interval=0.01,
-        fetch_batch_size=1,
+        fetch_size=1,
         flush_interval=0.01,
     )
     async def handler() -> None:

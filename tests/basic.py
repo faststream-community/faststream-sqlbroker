@@ -52,7 +52,7 @@ class SqlBrokerTestcaseConfig(BaseTestcaseConfig):
         kwargs.setdefault("retry_strategy", NoRetryStrategy())
         kwargs.setdefault("max_fetch_interval", 0.1)
         kwargs.setdefault("min_fetch_interval", 0.01)
-        kwargs.setdefault("fetch_batch_size", 5)
+        kwargs.setdefault("fetch_size", 5)
         kwargs.setdefault("max_not_processed_factor", 1.5)
         kwargs.setdefault("max_not_persisted_factor", 2.0)
         kwargs.setdefault("flush_interval", 0.01)

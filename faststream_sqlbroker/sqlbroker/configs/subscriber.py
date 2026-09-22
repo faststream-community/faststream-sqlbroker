@@ -19,7 +19,7 @@ class SqlBrokerSubscriberConfig(SubscriberUsecaseConfig):
     retry_strategy: RetryStrategyProto | None
     max_fetch_interval: float
     min_fetch_interval: float
-    fetch_batch_size: int
+    fetch_size: int
     max_not_processed_factor: float
     max_not_persisted_factor: float
     flush_interval: float
@@ -51,22 +51,20 @@ class SqlBrokerSubscriberConfig(SubscriberUsecaseConfig):
             raise SetupError(msg)
 
         if self.batch and not (
-            self.batch_max_records
-            <= self.fetch_batch_size * self.max_not_processed_factor
+            self.batch_max_records <= self.fetch_size * self.max_not_processed_factor
         ):
             msg = (
                 "batch_max_records must be less than or equal to "
-                "fetch_batch_size * max_not_processed_factor"
+                "fetch_size * max_not_processed_factor"
             )
             raise SetupError(msg)
 
         if self.batch and not (
-            self.batch_max_records
-            <= self.fetch_batch_size * self.max_not_persisted_factor
+            self.batch_max_records <= self.fetch_size * self.max_not_persisted_factor
         ):
             msg = (
                 "batch_max_records must be less than or equal to "
-                "fetch_batch_size * max_not_persisted_factor"
+                "fetch_size * max_not_persisted_factor"
             )
             raise SetupError(msg)
 

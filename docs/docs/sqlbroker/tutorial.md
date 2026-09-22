@@ -107,9 +107,9 @@ The broker's and publisher's `.publish_batch()` methods insert all messages in a
 - **`queues`** — List of queue names to consume from.
 - **`max_workers`** (default: `1`) — Number of concurrent handler coroutines.
 - **`retry_strategy`** (default: `NoRetryStrategy()`) — Called to determine if and how soon a [Nacked](#nack){.internal-link} message is retried.
-- **`fetch_batch_size`** — Maximum number of messages to fetch in a single batch. A fetch's actual limit might be lower if either the acquired-but-not-yet-processed or acquired-but-not-yet-persisted set has less free capacity.
-- **`max_not_processed_factor`** (default: `1.5`) — Multiplier for `fetch_batch_size` to cap the size of the set of acquired-but-not-yet-processed messages.
-- **`max_not_persisted_factor`** (default: `2.0`) — Multiplier for `fetch_batch_size` to cap the size of the set of acquired messages whose state has not yet been persisted to the database. Since this set always contains the acquired-but-not-yet-processed one, setting it below `max_not_processed_factor` makes the latter have no effect and emits a warning.
+- **`fetch_size`** — Maximum number of messages to fetch in a single batch. A fetch's actual limit might be lower if either the acquired-but-not-yet-processed or acquired-but-not-yet-persisted set has less free capacity.
+- **`max_not_processed_factor`** (default: `1.5`) — Multiplier for `fetch_size` to cap the size of the set of acquired-but-not-yet-processed messages.
+- **`max_not_persisted_factor`** (default: `2.0`) — Multiplier for `fetch_size` to cap the size of the set of acquired messages whose state has not yet been persisted to the database. Since this set always contains the acquired-but-not-yet-processed one, setting it below `max_not_processed_factor` makes the latter have no effect and emits a warning.
 - **`min_fetch_interval`** (default: `max_fetch_interval`) — Minimum interval between consecutive fetches. If the last fetch was full (returned as many messages as the fetch's limit), the next fetch happens after both (i) minimum fetch interval has passed, and (ii) capacity equal to the fetch batch size has freed up in both the acquired-but-not-yet-processed and acquired-but-not-yet-persisted sets.
 - **`max_fetch_interval`** — Maximum interval between consecutive fetches.
 - **`flush_interval`** — Interval between flushes of processed message state to the database.
@@ -239,7 +239,7 @@ Set `batch=True` to call the handler once per group of messages rather than once
 #### Batch-only subscriber parameters
 
 - **`batch`** (default: `False`) — Call the handler once per group of messages rather than once per message. Requires `max_workers=1`.
-- **`batch_max_records`** (default: `fetch_batch_size`) — Maximum number of messages in a single handler batch. Must not exceed `fetch_batch_size` multiplied by either `max_not_processed_factor` or `max_not_persisted_factor`.
+- **`batch_max_records`** (default: `fetch_size`) — Maximum number of messages in a single handler batch. Must not exceed `fetch_size` multiplied by either `max_not_processed_factor` or `max_not_persisted_factor`.
 - **`batch_max_accumulation_timeout_factor`** (default: `0`) — Multiplier for `max_fetch_interval` used to determine the batch accumulation timeout. The effective timeout is `max_fetch_interval * batch_max_accumulation_timeout_factor + 5 ms`. The accumulation timer starts when the first message arrives. Messages are collected until either `batch_max_records` is reached or the timer expires.
 
 #### Handler parameters

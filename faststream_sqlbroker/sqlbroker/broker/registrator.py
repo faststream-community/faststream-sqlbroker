@@ -43,7 +43,7 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
         retry_strategy: RetryStrategyProto | None = RETRY_STRATEGY_DEFAULT,
         max_fetch_interval: float,
         min_fetch_interval: float | None = None,
-        fetch_batch_size: int,
+        fetch_size: int,
         max_not_processed_factor: float = MAX_NOT_PROCESSED_FACTOR_DEFAULT,
         max_not_persisted_factor: float = MAX_NOT_PERSISTED_FACTOR_DEFAULT,
         flush_interval: float,
@@ -84,16 +84,16 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
             capacity equal to the fetch batch size has freed up in both the
             acquired-but-not-yet-processed and acquired-but-not-yet-persisted
             sets.
-        fetch_batch_size:
+        fetch_size:
             Maximum number of messages to fetch in a single batch. A fetch's
             actual limit might be lower if either the
             acquired-but-not-yet-processed or acquired-but-not-yet-persisted set
             has less free capacity.
         max_not_processed_factor:
-            Multiplier for `fetch_batch_size` to cap the size of the set of
+            Multiplier for `fetch_size` to cap the size of the set of
             acquired-but-not-yet-processed messages.
         max_not_persisted_factor:
-            Multiplier for `fetch_batch_size` to cap the size of the set of
+            Multiplier for `fetch_size` to cap the size of the set of
             acquired messages whose state has not yet been persisted to the
             database. Since this set always contains the
             acquired-but-not-yet-processed one, setting it below
@@ -118,7 +118,7 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
             message. Requires `max_workers=1`.
         batch_max_records:
             Maximum number of messages in a single handler batch. Must not
-            exceed `fetch_batch_size` multiplied by either
+            exceed `fetch_size` multiplied by either
             `max_not_processed_factor` or `max_not_persisted_factor`.
         batch_max_accumulation_timeout_factor:
             Multiplier for `max_fetch_interval` used to determine the batch
@@ -147,7 +147,7 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
             min_fetch_interval=(
                 max_fetch_interval if min_fetch_interval is None else min_fetch_interval
             ),
-            fetch_batch_size=fetch_batch_size,
+            fetch_size=fetch_size,
             max_not_processed_factor=max_not_processed_factor,
             max_not_persisted_factor=max_not_persisted_factor,
             flush_interval=flush_interval,

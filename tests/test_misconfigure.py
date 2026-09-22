@@ -38,7 +38,7 @@ async def test_subscriber_defaults(broker: SqlBroker) -> None:
         subscriber = broker.subscriber(
             queues=["test"],
             max_fetch_interval=1.0,
-            fetch_batch_size=10,
+            fetch_size=10,
             flush_interval=0.1,
         )
 
@@ -61,7 +61,7 @@ async def test_batch_subscriber_defaults(
     subscriber = broker.subscriber(
         queues=["test"],
         max_fetch_interval=1.0,
-        fetch_batch_size=10,
+        fetch_size=10,
         flush_interval=0.1,
         batch=True,
     )
@@ -81,7 +81,7 @@ async def test_warn_on_max_deliveries(broker: SqlBroker) -> None:
             retry_strategy=NoRetryStrategy(),
             max_fetch_interval=1.0,
             min_fetch_interval=0.1,
-            fetch_batch_size=10,
+            fetch_size=10,
             max_not_processed_factor=1.0,
             flush_interval=0.1,
             release_stuck_interval=10.0,
@@ -106,7 +106,7 @@ async def test_warn_when_retry_strategy_ignored(broker: SqlBroker) -> None:
             ),
             max_fetch_interval=1.0,
             min_fetch_interval=0.1,
-            fetch_batch_size=10,
+            fetch_size=10,
             max_not_processed_factor=1.0,
             flush_interval=0.1,
             release_stuck_interval=10.0,
@@ -127,7 +127,7 @@ async def test_warn_when_nack_without_retry_strategy(broker: SqlBroker) -> None:
             retry_strategy=None,
             max_fetch_interval=1.0,
             min_fetch_interval=0.1,
-            fetch_batch_size=10,
+            fetch_size=10,
             max_not_processed_factor=1.0,
             flush_interval=0.1,
             release_stuck_interval=10.0,
@@ -165,7 +165,7 @@ async def test_warn_when_batch_params_with_batch_false(
             retry_strategy=NoRetryStrategy(),
             max_fetch_interval=1.0,
             min_fetch_interval=0.1,
-            fetch_batch_size=10,
+            fetch_size=10,
             max_not_processed_factor=1.0,
             flush_interval=0.1,
             release_stuck_interval=10.0,
@@ -184,7 +184,7 @@ async def test_fail_when_batch_with_max_workers_gt_1(broker: SqlBroker) -> None:
             retry_strategy=NoRetryStrategy(),
             max_fetch_interval=1.0,
             min_fetch_interval=0.1,
-            fetch_batch_size=10,
+            fetch_size=10,
             max_not_processed_factor=1.0,
             flush_interval=0.1,
             release_stuck_interval=10.0,
@@ -194,14 +194,14 @@ async def test_fail_when_batch_with_max_workers_gt_1(broker: SqlBroker) -> None:
 
 
 @pytest.mark.asyncio()
-async def test_fail_when_batch_max_records_gt_fetch_batch_size_times_max_not_processed_factor(
+async def test_fail_when_batch_max_records_gt_fetch_size_times_max_not_processed_factor(
     broker: SqlBroker,
 ) -> None:
     with pytest.raises(
         SetupError,
         match=(
             "batch_max_records must be less than or equal to "
-            r"fetch_batch_size \* max_not_processed_factor"
+            r"fetch_size \* max_not_processed_factor"
         ),
     ):
         broker.subscriber(
@@ -210,7 +210,7 @@ async def test_fail_when_batch_max_records_gt_fetch_batch_size_times_max_not_pro
             retry_strategy=NoRetryStrategy(),
             max_fetch_interval=1.0,
             min_fetch_interval=0.1,
-            fetch_batch_size=10,
+            fetch_size=10,
             max_not_processed_factor=0.5,
             flush_interval=0.1,
             release_stuck_interval=10.0,
@@ -221,14 +221,14 @@ async def test_fail_when_batch_max_records_gt_fetch_batch_size_times_max_not_pro
 
 
 @pytest.mark.asyncio()
-async def test_fail_when_batch_max_records_gt_fetch_batch_size_times_max_not_persisted_factor(
+async def test_fail_when_batch_max_records_gt_fetch_size_times_max_not_persisted_factor(
     broker: SqlBroker,
 ) -> None:
     with pytest.raises(
         SetupError,
         match=(
             "batch_max_records must be less than or equal to "
-            r"fetch_batch_size \* max_not_persisted_factor"
+            r"fetch_size \* max_not_persisted_factor"
         ),
     ):
         broker.subscriber(
@@ -237,7 +237,7 @@ async def test_fail_when_batch_max_records_gt_fetch_batch_size_times_max_not_per
             retry_strategy=NoRetryStrategy(),
             max_fetch_interval=1.0,
             min_fetch_interval=0.1,
-            fetch_batch_size=10,
+            fetch_size=10,
             max_not_processed_factor=2.0,
             max_not_persisted_factor=0.5,
             flush_interval=0.1,
@@ -262,7 +262,7 @@ async def test_warn_when_max_not_persisted_factor_lt_max_not_processed_factor(
             retry_strategy=NoRetryStrategy(),
             max_fetch_interval=1.0,
             min_fetch_interval=0.1,
-            fetch_batch_size=10,
+            fetch_size=10,
             max_not_processed_factor=2.0,
             max_not_persisted_factor=1.0,
             flush_interval=0.1,
@@ -288,7 +288,7 @@ async def test_fail_when_archiving_without_archive_table(
             retry_strategy=NoRetryStrategy(),
             max_fetch_interval=1.0,
             min_fetch_interval=0.1,
-            fetch_batch_size=10,
+            fetch_size=10,
             max_not_processed_factor=1.0,
             flush_interval=0.1,
             release_stuck_interval=10.0,
@@ -308,7 +308,7 @@ async def test_no_fail_when_archiving_disabled_without_archive_table(
         retry_strategy=NoRetryStrategy(),
         max_fetch_interval=1.0,
         min_fetch_interval=0.1,
-        fetch_batch_size=10,
+        fetch_size=10,
         max_not_processed_factor=1.0,
         flush_interval=0.1,
         release_stuck_interval=10.0,
@@ -331,7 +331,7 @@ async def test_route_can_disable_archive_without_archive_table(
                 handler,
                 queues=["test"],
                 max_fetch_interval=1.0,
-                fetch_batch_size=10,
+                fetch_size=10,
                 flush_interval=0.1,
                 retain_in_archive_on_ack=False,
                 retain_in_archive_on_reject=False,
@@ -359,7 +359,7 @@ async def test_warn_when_ack_first_used(broker: SqlBroker) -> None:
             retry_strategy=NoRetryStrategy(),
             max_fetch_interval=1.0,
             min_fetch_interval=0.1,
-            fetch_batch_size=10,
+            fetch_size=10,
             max_not_processed_factor=1.0,
             flush_interval=0.1,
             release_stuck_interval=10.0,
