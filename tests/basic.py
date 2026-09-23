@@ -55,7 +55,7 @@ class SqlBrokerTestcaseConfig(BaseTestcaseConfig):
         kwargs.setdefault("fetch_size", 5)
         kwargs.setdefault("max_not_processed_factor", 1.5)
         kwargs.setdefault("max_not_persisted_factor", 2.0)
-        kwargs.setdefault("flush_interval", 0.01)
+        kwargs.setdefault("max_flush_interval", 0.01)
         kwargs.setdefault("release_stuck_interval", 60)
         kwargs.setdefault("release_stuck_timeout", 60 * 10)
         kwargs.setdefault("max_deliveries", None)

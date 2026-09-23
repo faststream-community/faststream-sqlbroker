@@ -22,6 +22,8 @@ MAX_WORKERS_DEFAULT = 1
 RETRY_STRATEGY_DEFAULT: RetryStrategyProto = NoRetryStrategy()
 MAX_NOT_PROCESSED_FACTOR_DEFAULT = 1.5
 MAX_NOT_PERSISTED_FACTOR_DEFAULT = 2.0
+MIN_FLUSH_INTERVAL_DEFAULT = 0
+EARLY_CAPACITY_FLUSH_FACTOR_DEFAULT = 0.5
 RELEASE_STUCK_INTERVAL_DEFAULT = 60
 RELEASE_STUCK_TIMEOUT_DEFAULT = 60 * 10
 MAX_DELIVERIES_DEFAULT: int | None = None
@@ -46,7 +48,9 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
         fetch_size: int,
         max_not_processed_factor: float = MAX_NOT_PROCESSED_FACTOR_DEFAULT,
         max_not_persisted_factor: float = MAX_NOT_PERSISTED_FACTOR_DEFAULT,
-        flush_interval: float,
+        max_flush_interval: float,
+        min_flush_interval: float = MIN_FLUSH_INTERVAL_DEFAULT,
+        early_capacity_flush_factor: float = EARLY_CAPACITY_FLUSH_FACTOR_DEFAULT,
         release_stuck_interval: float = RELEASE_STUCK_INTERVAL_DEFAULT,
         release_stuck_timeout: float = RELEASE_STUCK_TIMEOUT_DEFAULT,
         max_deliveries: int | None = MAX_DELIVERIES_DEFAULT,
@@ -99,8 +103,15 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
             acquired-but-not-yet-processed one, setting it below
             `max_not_processed_factor` makes the latter have no effect and emits
             a warning.
-        flush_interval:
-            Interval between flushes of processed message state to the database.
+        max_flush_interval:
+            Maximum interval between flushes of processed message state to the database.
+        min_flush_interval:
+            Minimum interval after the first processed message before processed
+            message state is flushed to the database.
+        early_capacity_flush_factor:
+            Fraction of the gap between the queued-message target and the fetch
+            threshold. A persistence capacity deficit at least this large flushes
+            processed message state before `max_flush_interval`.
         release_stuck_interval:
             Interval between checks for stuck `PROCESSING` messages in the
             subscriber's queues.
@@ -150,7 +161,9 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
             fetch_size=fetch_size,
             max_not_processed_factor=max_not_processed_factor,
             max_not_persisted_factor=max_not_persisted_factor,
-            flush_interval=flush_interval,
+            max_flush_interval=max_flush_interval,
+            min_flush_interval=min_flush_interval,
+            early_capacity_flush_factor=early_capacity_flush_factor,
             release_stuck_interval=release_stuck_interval,
             release_stuck_timeout=release_stuck_timeout,
             max_deliveries=max_deliveries,

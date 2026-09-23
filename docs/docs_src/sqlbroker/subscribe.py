@@ -19,7 +19,7 @@ app = FastStream(broker)
     ),
     max_fetch_interval=1,
     fetch_size=10,
-    flush_interval=1,
+    max_flush_interval=1,
 )
 async def handler(
     body: str,

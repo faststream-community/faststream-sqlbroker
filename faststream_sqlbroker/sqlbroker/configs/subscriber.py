@@ -22,7 +22,9 @@ class SqlBrokerSubscriberConfig(SubscriberUsecaseConfig):
     fetch_size: int
     max_not_processed_factor: float
     max_not_persisted_factor: float
-    flush_interval: float
+    max_flush_interval: float
+    min_flush_interval: float
+    early_capacity_flush_factor: float
     release_stuck_interval: float
     release_stuck_timeout: float
     max_deliveries: int | None

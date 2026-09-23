@@ -41,7 +41,7 @@ async def test_shutdown_recovers_dequeued_message(
             min_fetch_interval=0,
             max_not_processed_factor=2,
             max_not_persisted_factor=2,
-            flush_interval=60,
+            max_flush_interval=60,
             release_stuck_interval=3600,
             release_stuck_timeout=3600,
             batch=batch,
@@ -132,17 +132,17 @@ async def test_shutdown_recovers_dequeued_message(
 
         assert subscriber._not_processed_count == 0
         assert subscriber._not_persisted_count == 0
-        assert subscriber._pending_consume_queue.empty()
-        assert subscriber._flush_buffer == []
+        assert subscriber._pending_queue.empty()
+        assert subscriber._flushable_queue == []
         assert all(getter_task.done() for getter_task in getter_tasks)
-        await asyncio.wait_for(subscriber._pending_consume_queue.join(), timeout=1)
+        await asyncio.wait_for(subscriber._pending_queue.join(), timeout=1)
 
 
 @pytest_asyncio.fixture
 async def waiting_subscriber(engine: AsyncEngine) -> AsyncIterator[SqlBrokerSubscriber]:
     broker = SqlBroker(engine=engine, logger=None)
     subscriber = broker.subscriber(
-        queues=["wait"], fetch_size=1, max_fetch_interval=1, flush_interval=1
+        queues=["wait"], fetch_size=1, max_fetch_interval=1, max_flush_interval=1
     )
     subscriber._stop_task = asyncio.create_task(subscriber._stop_event.wait())
     try:

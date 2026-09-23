@@ -19,7 +19,7 @@ class MyModel(BaseModel):
     max_workers=1,
     max_fetch_interval=1,
     fetch_size=10,
-    flush_interval=1,
+    max_flush_interval=1,
     batch=True,
     batch_max_records=10,
 )

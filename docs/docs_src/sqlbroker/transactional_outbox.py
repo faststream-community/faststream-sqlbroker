@@ -35,7 +35,7 @@ publisher_kafka = broker_kafka.publisher("kafka_topic")
     queues=["sqlbroker_queue"],
     max_fetch_interval=1,
     fetch_size=10,
-    flush_interval=3,
+    max_flush_interval=3,
 )
 async def handle_msg(
     msg_body: dict,

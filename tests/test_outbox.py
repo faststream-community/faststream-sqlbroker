@@ -163,7 +163,7 @@ async def test_kafka_outbox(
         max_fetch_interval=1,
         min_fetch_interval=0,
         fetch_size=10,
-        flush_interval=3,
+        max_flush_interval=3,
     )
     received: dict[str, str] | None = None
     handled_headers: dict[str, str] | None = None

@@ -66,7 +66,9 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
         self._max_fetch_interval = config.max_fetch_interval
         self._min_fetch_interval = config.min_fetch_interval
         self._release_stuck_interval = config.release_stuck_interval
-        self._flush_interval = config.flush_interval
+        self._max_flush_interval = config.max_flush_interval
+        self._min_flush_interval = config.min_flush_interval
+        self._early_capacity_flush_factor = config.early_capacity_flush_factor
 
         self._fetch_size = config.fetch_size
         self._max_not_processed_count = int(
@@ -85,10 +87,10 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
         self._retain_in_archive_on_reject = config.retain_in_archive_on_reject
 
         self._refill_threshold_margin = 0
-        self._max_refill_target_to_threshold_factor = 1
+        self._max_refill_target_to_threshold_factor = 2
 
-        self._pending_consume_queue = asyncio.Queue[SqlBrokerInnerMessage]()
-        self._flush_buffer: list[SqlBrokerInnerMessage] = []
+        self._pending_queue = asyncio.Queue[SqlBrokerInnerMessage]()
+        self._flushable_queue: list[SqlBrokerInnerMessage] = []
         self._stop_event = asyncio.Event()
         self._check_if_may_fetch_event = asyncio.Event()
         self._check_if_may_flush_event = asyncio.Event()
@@ -125,8 +127,8 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
         )
         self._not_processed_count = 0
         self._not_persisted_count = 0
-        self._flush_buffer.clear()
-        self._pending_consume_queue = asyncio.Queue[SqlBrokerInnerMessage]()
+        self._flushable_queue.clear()
+        self._pending_queue = asyncio.Queue[SqlBrokerInnerMessage]()
         self._tasks.clear()
 
         for _ in range(self._worker_count):
@@ -180,23 +182,35 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
             pass
 
     @property
-    def _available_fetch_capacity(self) -> int:
-        return min(
-            self._max_not_processed_count - self._not_processed_count,
-            self._max_not_persisted_count - self._not_persisted_count,
-        )
-
-    @property
     def _pending_count(self) -> int:
-        return self._pending_consume_queue.qsize()
+        return self._pending_queue.qsize()
 
     @property
-    def _refill_threshold_and_target(self) -> tuple[int, int]:
-        target = min(
+    def _flushable_count(self) -> int:
+        return len(self._flushable_queue)
+
+    @property
+    def _not_processed_capacity(self) -> int:
+        return self._max_not_processed_count - self._not_processed_count
+
+    @property
+    def _not_persisted_capacity(self) -> int:
+        return self._max_not_persisted_count - self._not_persisted_count
+
+    @property
+    def _fetch_capacity(self) -> int:
+        return min(self._not_processed_capacity, self._not_persisted_capacity)
+
+    @property
+    def _refill_target(self) -> int:
+        return min(
             self._fetch_size,
             self._max_not_processed_count,
             self._max_not_persisted_count,
         )
+
+    @property
+    def _refill_threshold(self) -> int:
         threshold = self._worker_count
 
         if self._timers.consumption_rate is not None:
@@ -206,17 +220,19 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
                 + self._refill_threshold_margin
             )
 
-        return (
-            min(threshold, target // self._max_refill_target_to_threshold_factor),
-            target,
+        return min(
+            threshold, self._refill_target // self._max_refill_target_to_threshold_factor
         )
 
     @property
+    def _refill_capacity(self) -> int:
+        return self._refill_target - self._pending_count
+
+    @property
     def _refill_demand(self) -> int:
-        threshold, target = self._refill_threshold_and_target
         return (
-            max(0, target - self._pending_count)
-            if self._pending_count <= threshold
+            max(0, self._refill_capacity)
+            if self._pending_count <= self._refill_threshold
             else 0
         )
 
@@ -230,7 +246,7 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
                 self._check_if_may_fetch_event.clear()
 
                 fetch_limit = min(
-                    self._fetch_size, self._refill_demand, self._available_fetch_capacity
+                    self._fetch_size, self._refill_demand, self._fetch_capacity
                 )
                 if fetch_limit <= 0:
                     await self._wait_for_first_event_or_timeout(
@@ -264,14 +280,14 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
                 for message in batch:
                     self._not_processed_count += 1
                     self._not_persisted_count += 1
-                    self._pending_consume_queue.put_nowait(message)
+                    self._pending_queue.put_nowait(message)
         finally:
-            self._requeue_pending_consume_queue()
+            self._requeue_pending_queue()
 
     async def _worker_loop(self) -> None:
         while True:
             message, _ = await self._wait_until_stop_event(
-                self._pending_consume_queue.get(),
+                self._pending_queue.get(),
                 on_cancelled_result=self._requeue_fetched_message,
             )
             if not message:
@@ -298,39 +314,65 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
                 self._check_if_may_fetch_or_flush()
 
                 self._buffer_for_flush(message)
-                self._pending_consume_queue.task_done()
+                self._pending_queue.task_done()
 
     async def _flush_loop(self) -> None:
         while not self._stop_event.is_set():
             self._check_if_may_flush_event.clear()
-            timeout = None
-            if self._flushable_since is not None:
-                timeout = (
-                    self._flushable_since + self._flush_interval - time.monotonic()
+
+            if self._flushable_since is None:
+                await self._wait_for_first_event_or_timeout(
+                    self._check_if_may_flush_event,
+                    self._stop_event,
                 )
-                refill = min(
-                    self._refill_demand,
-                    self._max_not_processed_count - self._not_processed_count,
+                continue
+
+            if (
+                min_timeout := self._flushable_since
+                + self._min_flush_interval
+                - time.monotonic()
+            ) > 0:
+                await self._wait_for_first_event_or_timeout(
+                    self._stop_event,
+                    timeout=min_timeout,
                 )
-                capacity = self._max_not_persisted_count - self._not_persisted_count
-                if (
-                    timeout <= 0
-                    or len(self._flush_buffer) >= self._fetch_size
-                    or refill > capacity
-                ):
-                    try:
-                        await self._timers.time_flush(self._flush_results())
-                    except Exception as exc:
-                        self._log(
-                            logging.ERROR, _FLUSH_CLIENT_ERROR_MESSAGE, exc_info=exc
-                        )
-                        await self._sleep_until_stop_event(_CLIENT_ERROR_RETRY_DELAY)
-                    continue
+                continue
+
+            max_timeout = (
+                self._flushable_since + self._max_flush_interval - time.monotonic()
+            )
+            anticipated_refill = min(
+                max(0, self._refill_capacity),
+                self._not_processed_capacity,
+            )
+            capacity_deficit = max(0, anticipated_refill - self._not_persisted_capacity)
+            normal_refill_size = self._refill_target - self._refill_threshold
+            proactive_capacity_deficit = (
+                normal_refill_size > 0
+                and capacity_deficit >= ceil(
+                    self._early_capacity_flush_factor * normal_refill_size
+                )
+            )
+            reactive_capacity_deficit = (
+                self._pending_count <= self._refill_threshold and capacity_deficit > 0
+            )
+            if (
+                max_timeout <= 0
+                or self._flushable_count >= self._fetch_size
+                or proactive_capacity_deficit
+                or reactive_capacity_deficit
+            ):
+                try:
+                    await self._timers.time_flush(self._flush_results())
+                except Exception as exc:
+                    self._log(logging.ERROR, _FLUSH_CLIENT_ERROR_MESSAGE, exc_info=exc)
+                    await self._sleep_until_stop_event(_CLIENT_ERROR_RETRY_DELAY)
+                continue
 
             await self._wait_for_first_event_or_timeout(
                 self._check_if_may_flush_event,
                 self._stop_event,
-                timeout=timeout,
+                timeout=max_timeout,
             )
 
     async def _release_stuck_loop(self) -> None:
@@ -355,17 +397,17 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
         self, result: SqlBrokerInnerMessage | Iterable[SqlBrokerInnerMessage]
     ) -> None:
         if isinstance(result, Iterable):
-            self._flush_buffer.extend(result)
+            self._flushable_queue.extend(result)
         else:
-            self._flush_buffer.append(result)
-        if self._flush_buffer and self._flushable_since is None:
+            self._flushable_queue.append(result)
+        if self._flushable_queue and self._flushable_since is None:
             self._flushable_since = time.monotonic()
         self._check_if_may_flush_event.set()
 
     def _pop_from_flush_buffer(self) -> list[SqlBrokerInnerMessage]:
         # keep this sync
-        messages = copy.copy(self._flush_buffer)
-        self._flush_buffer.clear()
+        messages = copy.copy(self._flushable_queue)
+        self._flushable_queue.clear()
         self._flushable_since = None
         return messages
 
@@ -418,10 +460,10 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
             self._restore_results(to_delete_from_primary, flushable_since)
             raise
 
-    def _requeue_pending_consume_queue(self) -> None:
+    def _requeue_pending_queue(self) -> None:
         while True:
             try:
-                message = self._pending_consume_queue.get_nowait()
+                message = self._pending_queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
             self._requeue_fetched_message(message)
@@ -430,7 +472,7 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
         message.requeue_from_fetched()
         self._not_processed_count -= 1
         self._buffer_for_flush(message)
-        self._pending_consume_queue.task_done()
+        self._pending_queue.task_done()
 
     async def _wait_until_stop_event(
         self,
@@ -677,21 +719,20 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
                     max(self._backoff_seed, self._empty_interval * self._backoff_factor),
                 )
                 interval = self._empty_interval
-            
+
             else:
                 self._empty_interval = 0.0
-                
+
                 if received == requested:
                     interval = self._minimum_interval
 
+                elif publication_rate := self._publication_rate.estimate(completed_at):
+                    interval = min(
+                        self._maximum_interval,
+                        self._min_expected_fetch_size / publication_rate,
+                    )
                 else:
-                    if publication_rate := self._publication_rate.estimate(completed_at):
-                        interval = min(
-                            self._maximum_interval,
-                            self._min_expected_fetch_size / publication_rate,
-                        )
-                    else:
-                        interval = self._minimum_interval
+                    interval = self._minimum_interval
 
             interval = max(self._minimum_interval, interval)
 
@@ -728,15 +769,19 @@ class SqlBrokerBatchSubscriber(SqlBrokerSubscriber):
 
     @property
     @override
-    def _refill_threshold_and_target(self) -> tuple[int, int]:
-        threshold, target = super()._refill_threshold_and_target
-        return max(threshold, self._batch_max_records - 1), max(target, self._batch_max_records)
+    def _refill_threshold(self) -> int:
+        return max(super()._refill_threshold, self._batch_max_records - 1)
+
+    @property
+    @override
+    def _refill_target(self) -> int:
+        return max(super()._refill_target, self._batch_max_records)
 
     async def _gather_message(
         self, batch: list[SqlBrokerInnerMessage], timeout: float | None = None
     ) -> bool:
         message, stopped = await self._wait_until_stop_event(
-            self._pending_consume_queue.get(),
+            self._pending_queue.get(),
             timeout=timeout,
             on_cancelled_result=batch.append,
         )
@@ -757,7 +802,7 @@ class SqlBrokerBatchSubscriber(SqlBrokerSubscriber):
                 and (remaining := (deadline - time.monotonic())) > 0
             ):
                 try:
-                    batch.append(self._pending_consume_queue.get_nowait())
+                    batch.append(self._pending_queue.get_nowait())
                     continue
                 except asyncio.QueueEmpty:
                     if await self._gather_message(batch, timeout=remaining):
@@ -811,7 +856,7 @@ class SqlBrokerBatchSubscriber(SqlBrokerSubscriber):
                 for message in batch:
                     self._not_processed_count -= 1
                     self._buffer_for_flush(message)
-                    self._pending_consume_queue.task_done()
+                    self._pending_queue.task_done()
 
                 self._processing_count = 0
                 self._check_if_may_fetch_or_flush()
