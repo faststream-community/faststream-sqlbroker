@@ -17,23 +17,30 @@ class SqlBrokerSubscriberConfig(SubscriberUsecaseConfig):
     queues: list[str]
     max_workers: int
     retry_strategy: RetryStrategyProto | None
-    max_fetch_interval: float
-    min_fetch_interval: float
     fetch_size: int
+    max_fetch_interval: float
+    min_fetch_interval: float | None
     max_not_processed_factor: float
     max_not_persisted_factor: float
     max_flush_interval: float
     min_flush_interval: float
-    early_capacity_flush_factor: float
     release_stuck_interval: float
     release_stuck_timeout: float
     max_deliveries: int | None
     batch: bool
     batch_max_records: int
-    batch_max_accumulation_timeout_factor: float = 0
-    _batch_max_records_explicit: bool = False
     retain_in_archive_on_ack: bool = True
     retain_in_archive_on_reject: bool = True
+    _fetch_backoff_seed: float
+    _fetch_backoff_factor: float
+    _publication_rate_stale_after_factor: float
+    _publication_rate_half_life_factor: float
+    _min_expected_fetch_size: int
+    _latency_averaging_window: int
+    _early_capacity_flush_factor: float
+    _max_flushable_count_to_fetch_size_factor: float | None
+    _batch_max_accumulation_timeout_factor: float = 0
+    _batch_max_records_explicit: bool = False
 
     def validate(self) -> None:
         if (
@@ -82,11 +89,11 @@ class SqlBrokerSubscriberConfig(SubscriberUsecaseConfig):
 
         if not self.batch and (
             self._batch_max_records_explicit
-            or self.batch_max_accumulation_timeout_factor != 0
+            or self._batch_max_accumulation_timeout_factor != 0
         ):
             warnings.warn(
                 "Be aware that batch_max_records and "
-                "batch_max_accumulation_timeout_factor are ignored when batch=False.",
+                "_batch_max_accumulation_timeout_factor are ignored when batch=False.",
                 UserWarning,
                 stacklevel=4,
             )

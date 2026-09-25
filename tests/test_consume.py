@@ -357,7 +357,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
                 retain_in_archive_on_reject=retain_in_archive_on_reject,
                 batch=batch,
                 batch_max_records=1 if batch else None,
-                batch_max_accumulation_timeout_factor=0,
+                _batch_max_accumulation_timeout_factor=0,
             )
             async def handler(msg: Any) -> None:
                 if batch:
@@ -1218,7 +1218,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             ack_policy=AckPolicy.NACK_ON_ERROR,
             batch=batch,
             batch_max_records=4 if batch else None,
-            batch_max_accumulation_timeout_factor=0,
+            _batch_max_accumulation_timeout_factor=0,
         )
         async def handler(msg: Any) -> None:
             nonlocal attempted
@@ -1536,7 +1536,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
                 ack_policy=AckPolicy.NACK_ON_ERROR,
                 batch=batch,
                 batch_max_records=1 if batch else None,
-                batch_max_accumulation_timeout_factor=0,
+                _batch_max_accumulation_timeout_factor=0,
             )
             async def handler(msg: Any) -> None:
                 nonlocal attempted
@@ -1678,7 +1678,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             max_deliveries=20,
             batch=True,
             batch_max_records=3,
-            batch_max_accumulation_timeout_factor=0.04,
+            _batch_max_accumulation_timeout_factor=0.04,
             ack_policy=AckPolicy.REJECT_ON_ERROR,
             retain_in_archive_on_ack=retain_in_archive_on_ack,
         )
@@ -1761,7 +1761,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             max_deliveries=20,
             batch=True,
             batch_max_records=2,
-            batch_max_accumulation_timeout_factor=0.49,
+            _batch_max_accumulation_timeout_factor=0.49,
             ack_policy=AckPolicy.REJECT_ON_ERROR,
         )
         async def handler(bodies: list[dict[str, Any]]) -> None:
@@ -1821,7 +1821,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             max_deliveries=20,
             batch=True,
             batch_max_records=5,
-            batch_max_accumulation_timeout_factor=9,
+            _batch_max_accumulation_timeout_factor=9,
             ack_policy=AckPolicy.REJECT_ON_ERROR,
         )
         async def handler(bodies: list[dict[str, Any]]) -> None:
@@ -1862,7 +1862,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             max_deliveries=20,
             batch=True,
             batch_max_records=5,
-            batch_max_accumulation_timeout_factor=0.99,
+            _batch_max_accumulation_timeout_factor=0.99,
             ack_policy=AckPolicy.REJECT_ON_ERROR,
         )
         async def handler(bodies: list[dict[str, Any]]) -> None:
@@ -1932,7 +1932,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             max_deliveries=20,
             batch=True,
             batch_max_records=2,
-            batch_max_accumulation_timeout_factor=0.99,
+            _batch_max_accumulation_timeout_factor=0.99,
             ack_policy=AckPolicy.REJECT_ON_ERROR,
         )
         async def handler(bodies: list[dict[str, Any]]) -> None:
@@ -2009,7 +2009,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             max_deliveries=20,
             batch=True,
             batch_max_records=2,
-            batch_max_accumulation_timeout_factor=0.04,
+            _batch_max_accumulation_timeout_factor=0.04,
             ack_policy=AckPolicy.NACK_ON_ERROR,
         )
         async def handler(bodies: list[dict[str, Any]]) -> None:
@@ -2077,7 +2077,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             max_deliveries=20,
             batch=True,
             batch_max_records=3,
-            batch_max_accumulation_timeout_factor=0.04,
+            _batch_max_accumulation_timeout_factor=0.04,
             ack_policy=AckPolicy.NACK_ON_ERROR,
         )
         async def handler(batch: SqlBrokerBatchMessageAnnotation) -> None:
@@ -2192,7 +2192,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             max_deliveries=20,
             batch=True,
             batch_max_records=2,
-            batch_max_accumulation_timeout_factor=0.04,
+            _batch_max_accumulation_timeout_factor=0.04,
             ack_policy=AckPolicy.ACK,
         )
         async def handler(
@@ -2267,7 +2267,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             max_deliveries=20,
             batch=True,
             batch_max_records=2,
-            batch_max_accumulation_timeout_factor=0.04,
+            _batch_max_accumulation_timeout_factor=0.04,
             ack_policy=AckPolicy.NACK_ON_ERROR,
         )
         async def handler(
@@ -2434,7 +2434,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             max_deliveries=20,
             batch=True,
             batch_max_records=2,
-            batch_max_accumulation_timeout_factor=0.04,
+            _batch_max_accumulation_timeout_factor=0.04,
             ack_policy=AckPolicy.NACK_ON_ERROR,
         )
         async def handler(
@@ -2499,7 +2499,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             release_stuck_timeout=10,
             batch=True,
             batch_max_records=2,
-            batch_max_accumulation_timeout_factor=0.04,
+            _batch_max_accumulation_timeout_factor=0.04,
             ack_policy=AckPolicy.REJECT_ON_ERROR,
         )
         async def handler(bodies: list[MyModel]) -> None:
@@ -2552,7 +2552,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             release_stuck_timeout=10,
             batch=True,
             batch_max_records=2,
-            batch_max_accumulation_timeout_factor=0.04,
+            _batch_max_accumulation_timeout_factor=0.04,
             ack_policy=AckPolicy.REJECT_ON_ERROR,
             decoder=decoder,
         )
@@ -2599,7 +2599,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             max_deliveries=20,
             batch=True,
             batch_max_records=2,
-            batch_max_accumulation_timeout_factor=0.04,
+            _batch_max_accumulation_timeout_factor=0.04,
             ack_policy=AckPolicy.REJECT_ON_ERROR,
         )
         async def handler(

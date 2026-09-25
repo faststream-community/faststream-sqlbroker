@@ -46,7 +46,7 @@ async def test_shutdown_recovers_dequeued_message(
             release_stuck_timeout=3600,
             batch=batch,
             batch_max_records=2 if batch else None,
-            batch_max_accumulation_timeout_factor=1 if batch else 0,
+            _batch_max_accumulation_timeout_factor=1 if batch else 0,
         )
         received: list[dict[str, int]] = []
 

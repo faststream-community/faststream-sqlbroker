@@ -99,7 +99,9 @@ ignore = [
 ]
 
 "benchmarks/**/*.py" = [
-    "T201"
+    "T201",
+    "INP001",
+    "S311",
 ]
 
 # FIXME

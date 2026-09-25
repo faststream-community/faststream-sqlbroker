@@ -47,8 +47,15 @@ async def test_subscriber_defaults(broker: SqlBroker) -> None:
     assert subscriber.config.ack_policy is AckPolicy.REJECT_ON_ERROR
     assert subscriber.config.max_not_processed_factor == 1.5
     assert subscriber.config.max_not_persisted_factor == 2.0
-    assert subscriber.config.min_fetch_interval == 1.0
+    assert subscriber.config.min_fetch_interval is None
+    assert subscriber.config._fetch_backoff_seed == 0.01
+    assert subscriber.config._fetch_backoff_factor == 2
+    assert subscriber.config._publication_rate_stale_after_factor == 4
+    assert subscriber.config._publication_rate_half_life_factor == 1
+    assert subscriber.config._min_expected_fetch_size == 1
+    assert subscriber.config._latency_averaging_window == 20
     assert subscriber.config.max_deliveries is None
+    assert subscriber.config._max_flushable_count_to_fetch_size_factor == 1
     assert subscriber.config.release_stuck_interval == 60
     assert subscriber.config.release_stuck_timeout == 60 * 10
     assert caught == []
@@ -141,10 +148,10 @@ async def test_warn_when_nack_without_retry_strategy(broker: SqlBroker) -> None:
     "kwargs",
     (
         {"batch_max_records": 5},
-        {"batch_max_accumulation_timeout_factor": 1.0},
+        {"_batch_max_accumulation_timeout_factor": 1.0},
         {
             "batch_max_records": 5,
-            "batch_max_accumulation_timeout_factor": 1.0,
+            "_batch_max_accumulation_timeout_factor": 1.0,
         },
     ),
 )
@@ -155,7 +162,7 @@ async def test_warn_when_batch_params_with_batch_false(
     with pytest.warns(
         UserWarning,
         match=(
-            "batch_max_records and batch_max_accumulation_timeout_factor "
+            "batch_max_records and _batch_max_accumulation_timeout_factor "
             "are ignored when batch=False"
         ),
     ):

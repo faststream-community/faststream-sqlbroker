@@ -1,0 +1,486 @@
+r"""Subscriber throughput and flow-control benchmark.
+
+Runs a real SqlBroker subscriber in real time. Its client is either a fake one,
+which keeps messages in memory and sleeps for the configured fetch and flush
+latencies, or the real one, which talks to the database at --url. Each message's
+handler burns CPU, then awaits a sleep, then inserts rows in one transaction
+on the broker's engine; each part is sized by a case field.
+
+    uv run python benchmarks/subscriber.py
+    uv run python benchmarks/subscriber.py default db-handler --client real \
+        --url postgresql+asyncpg://broker:<password>@localhost:5432/broker
+    uv run python benchmarks/subscriber.py default --workers 20 --handler-queries 1
+
+Every Case field is also an option that overrides it in all selected cases.
+Jitter kinds: none, uniform (±20%), exp, lognormal (coefficient of variation 0.5).
+
+Metrics cover the middle 80% of completions for a backlog, or of the publishing
+time for arrivals:
+  msg/s                  processed messages per second
+  util                   mean share of workers inside the handler
+  fetch/1k, flush/1k     client calls per 1000 processed messages
+  avg fetch, avg flush   messages per call, excluding empty fetches
+  fetch ms, flush ms     mean client call latency
+  pending                mean fetched messages not yet picked up by a worker
+  unpersisted            mean fetched messages whose final state is not yet flushed
+  wait ms, p99 ms        publish to handler start (arrivals only)
+"""
+
+import asyncio
+import collections
+import dataclasses
+import inspect
+import itertools
+import logging
+import math
+import random
+import statistics
+import tempfile
+import time
+from collections.abc import Awaitable, Callable, Iterable, Sequence
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Annotated, Any, NamedTuple
+
+import typer
+from sqlalchemy import (
+    BigInteger,
+    Column,
+    DateTime,
+    Integer,
+    Table,
+    delete,
+    insert,
+    make_url,
+)
+from sqlalchemy.dialects import mysql
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from faststream_sqlbroker import SqlBroker, SqlBrokerSchemaConfig, SqlBrokerSchemaType
+from faststream_sqlbroker.sqlbroker.message import (
+    SqlBrokerInnerMessage,
+    SqlBrokerMessageState,
+)
+from faststream_sqlbroker.sqlbroker.schema import define_sqlbroker_schema
+
+QUEUE = "benchmark"
+PUBLISH_CHUNK_SIZE = 1000
+LOGGER = logging.getLogger("benchmark")
+
+SCHEMA = SqlBrokerSchemaConfig(
+    message_table_name="benchmark_message", message_archive_table_name=None
+)
+MESSAGE_TABLE = define_sqlbroker_schema(config=SCHEMA).tables[SqlBrokerSchemaType.MESSAGE]
+# SQLite autoincrements only INTEGER primary keys, and MySQL rounds DATETIME to whole
+# seconds, which would hold back messages published less than half a second ago.
+MESSAGE_TABLE.c.id.type = BigInteger().with_variant(Integer, "sqlite")
+for column in MESSAGE_TABLE.columns:
+    if isinstance(column.type, DateTime):
+        column.type = DateTime().with_variant(mysql.DATETIME(fsp=6), "mysql")
+WORK_TABLE = Table(
+    "benchmark_work",
+    MESSAGE_TABLE.metadata,
+    Column("id", Integer, primary_key=True),
+    Column("message_id", BigInteger, nullable=False),
+)
+
+
+@dataclasses.dataclass
+class Case:
+    workers: int = 10
+    fetch_size: int = 100
+    max_not_processed_factor: float = 1.5
+    max_not_persisted_factor: float = 2.0
+    min_fetch_interval: float = 0.0
+    max_fetch_interval: float = 1.0
+    min_flush_interval: float = 0.0
+    max_flush_interval: float = 0.5
+    _early_capacity_flush_factor: float = 0.5
+
+    handler_cpu: float = 0.0
+    handler_sleep: float = 0.005
+    handler_queries: int = 0
+    handler_jitter: str = "uniform"
+
+    # Fake client only.
+    fetch_latency: float = 0.005
+    flush_latency: float = 0.005
+    latency_jitter: str = "uniform"
+
+    # A zero arrival rate drains a backlog of `messages` published before the start.
+    messages: int = 10_000
+    arrival_rate: float = 0.0
+    duration: float = 10.0
+    seed: int = 0
+
+
+class ClientKind(str, Enum):
+    FAKE = "fake"
+    REAL = "real"
+
+
+CASES = {
+    "default": Case(),
+    "slow-db": Case(fetch_latency=0.02, flush_latency=0.02),
+    "many-workers": Case(workers=40, handler_sleep=0.02),
+    "tight-capacity": Case(max_not_processed_factor=1.25, max_not_persisted_factor=1.25),
+    "jitter": Case(handler_jitter="exp", latency_jitter="lognormal"),
+    "arrivals": Case(arrival_rate=1400, handler_jitter="exp", latency_jitter="lognormal"),
+    "cpu-handler": Case(handler_cpu=0.0002, handler_sleep=0.0048),
+    "db-handler": Case(handler_sleep=0, handler_queries=2, messages=2_000),
+}
+
+
+def jitter(kind: str, seed: str) -> Callable[[], float]:
+    """Returns a sampler of multipliers with mean 1."""
+    source = random.Random(seed)
+    lognormal_sigma = math.sqrt(math.log(1 + 0.5**2))  # coefficient of variation 0.5
+    return {
+        "none": lambda: 1.0,
+        "uniform": lambda: source.uniform(0.8, 1.2),
+        "exp": lambda: source.expovariate(1),
+        "lognormal": lambda: source.lognormvariate(
+            -(lognormal_sigma**2) / 2, lognormal_sigma
+        ),
+    }[kind]
+
+
+def spin(seconds: float) -> None:
+    deadline = time.perf_counter() + seconds
+    while time.perf_counter() < deadline:
+        pass
+
+
+class FakeClient:
+    def __init__(self, case: Case) -> None:
+        self._case = case
+        self._jitter = jitter(case.latency_jitter, f"{case.seed}:client")
+        self._ids = itertools.count()
+        self._backlog: collections.deque[tuple[bytes, str, dict[str, str]]] = (
+            collections.deque()
+        )
+
+    async def enqueue_batch(
+        self, items: Iterable[tuple[bytes, str, dict[str, str], Any]], **kwargs: Any
+    ) -> None:
+        self._backlog.extend(
+            (payload, queue, headers) for payload, queue, headers, _ in items
+        )
+
+    async def fetch(
+        self, queues: list[str], *, limit: int
+    ) -> list[SqlBrokerInnerMessage]:
+        await asyncio.sleep(self._case.fetch_latency * self._jitter())
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        messages = []
+        for _ in range(min(limit, len(self._backlog))):
+            payload, queue, headers = self._backlog.popleft()
+            messages.append(
+                SqlBrokerInnerMessage(
+                    id=next(self._ids),
+                    queue=queue,
+                    state=SqlBrokerMessageState.PROCESSING,
+                    headers=headers,
+                    payload=payload,
+                    attempts_count=0,
+                    deliveries_count=1,
+                    created_at=now,
+                    first_attempt_at=None,
+                    next_attempt_at=now,
+                    last_attempt_at=None,
+                    acquired_at=now,
+                )
+            )
+        return messages
+
+    async def retry(self, messages: Sequence[SqlBrokerInnerMessage]) -> None:
+        if messages:
+            await asyncio.sleep(self._case.flush_latency * self._jitter())
+
+    async def archive(
+        self,
+        messages_to_archive: Sequence[SqlBrokerInnerMessage],
+        messages_to_delete: Sequence[SqlBrokerInnerMessage],
+    ) -> None:
+        if messages_to_archive or messages_to_delete:
+            await asyncio.sleep(self._case.flush_latency * self._jitter())
+
+    async def release_stuck(self, queues: list[str], timeout: float) -> None:
+        pass
+
+
+class Call(NamedTuple):
+    started_at: float
+    latency: float
+    size: int
+
+
+@dataclasses.dataclass
+class Trace:
+    fetched_at: float
+    published_at: float = math.nan
+    started_at: float = math.inf
+    finished_at: float = math.inf
+    persisted_at: float = math.inf
+
+
+class RecordingClient:
+    def __init__(self, client: Any) -> None:
+        self._client = client
+        self.traces: dict[int, Trace] = {}
+        self.fetches: list[Call] = []
+        self.flushes: list[Call] = []
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+    async def fetch(
+        self, queues: list[str], *, limit: int
+    ) -> list[SqlBrokerInnerMessage]:
+        started_at = time.perf_counter()
+        messages = await self._client.fetch(queues, limit=limit)
+        finished_at = time.perf_counter()
+        self.fetches.append(Call(started_at, finished_at - started_at, len(messages)))
+        for message in messages:
+            self.traces[message.id] = Trace(fetched_at=finished_at)
+        return messages
+
+    async def retry(self, messages: Sequence[SqlBrokerInnerMessage]) -> None:
+        await self._flush(self._client.retry(messages), messages)
+
+    async def archive(
+        self,
+        messages_to_archive: Sequence[SqlBrokerInnerMessage],
+        messages_to_delete: Sequence[SqlBrokerInnerMessage],
+    ) -> None:
+        await self._flush(
+            self._client.archive(messages_to_archive, messages_to_delete),
+            messages_to_delete,
+        )
+
+    async def _flush(
+        self, call: Awaitable[None], messages: Sequence[SqlBrokerInnerMessage]
+    ) -> None:
+        started_at = time.perf_counter()
+        await call
+        finished_at = time.perf_counter()
+        if messages:
+            self.flushes.append(Call(started_at, finished_at - started_at, len(messages)))
+        for message in messages:
+            self.traces[message.id].persisted_at = finished_at
+
+
+async def run_case(case: Case, client_kind: ClientKind, url: str) -> dict[str, float]:
+    # Handlers that query must not starve the broker's own calls of connections.
+    engine = create_async_engine(url, pool_size=case.workers + 5)
+    async with engine.begin() as connection:
+        await connection.run_sync(MESSAGE_TABLE.metadata.create_all)
+        await connection.execute(delete(MESSAGE_TABLE))
+        await connection.execute(delete(WORK_TABLE))
+
+    broker = SqlBroker(
+        engine=engine, schema=SCHEMA, validate_schema_on_start=False, logger=LOGGER
+    )
+    await broker.connect()
+    config = broker.config.broker_config
+    recorder = RecordingClient(
+        config.client if client_kind is ClientKind.REAL else FakeClient(case)
+    )
+    config.client = recorder
+
+    handler_jitter = jitter(case.handler_jitter, f"{case.seed}:handler")
+    finished_at: list[float] = []
+    all_finished = asyncio.Event()
+
+    @broker.subscriber(
+        queues=[QUEUE],
+        max_workers=case.workers,
+        fetch_size=case.fetch_size,
+        max_not_processed_factor=case.max_not_processed_factor,
+        max_not_persisted_factor=case.max_not_persisted_factor,
+        min_fetch_interval=case.min_fetch_interval,
+        max_fetch_interval=case.max_fetch_interval,
+        min_flush_interval=case.min_flush_interval,
+        max_flush_interval=case.max_flush_interval,
+        _early_capacity_flush_factor=case._early_capacity_flush_factor,
+        retain_in_archive_on_ack=False,
+        retain_in_archive_on_reject=False,
+    )
+    async def handle(published_at: float) -> None:
+        # Injecting the message as a parameter would resolve it in a worker thread.
+        message_id = broker.context.get_local("message").raw_message.id
+        trace = recorder.traces[message_id]
+        trace.published_at = published_at
+        trace.started_at = time.perf_counter()
+        try:
+            factor = handler_jitter()
+            spin(case.handler_cpu * factor)
+            await asyncio.sleep(case.handler_sleep * factor)
+            if case.handler_queries:
+                async with engine.begin() as connection:
+                    for _ in range(case.handler_queries):
+                        await connection.execute(
+                            insert(WORK_TABLE).values(message_id=message_id)
+                        )
+        finally:
+            trace.finished_at = time.perf_counter()
+            finished_at.append(trace.finished_at)
+            if len(finished_at) == case.messages:
+                all_finished.set()
+
+    if case.arrival_rate:
+        await broker.start()
+        started_at = time.perf_counter()
+        await publish_arrivals(broker, case, until=started_at + case.duration)
+        window = started_at + 0.1 * case.duration, started_at + 0.9 * case.duration
+    else:
+        published_at = time.perf_counter()
+        for offset in range(0, case.messages, PUBLISH_CHUNK_SIZE):
+            chunk_size = min(PUBLISH_CHUNK_SIZE, case.messages - offset)
+            await broker.publish_batch(*[published_at] * chunk_size, queue=QUEUE)
+        await broker.start()
+        await all_finished.wait()
+        window = (
+            finished_at[len(finished_at) // 10],
+            finished_at[len(finished_at) * 9 // 10],
+        )
+    await broker.stop()
+    return summarize(case, recorder, *window)
+
+
+async def publish_arrivals(broker: SqlBroker, case: Case, until: float) -> None:
+    source = random.Random(f"{case.seed}:arrivals")
+    next_arrival_at = time.perf_counter()
+    while next_arrival_at < until:
+        await asyncio.sleep(next_arrival_at - time.perf_counter())
+        now = time.perf_counter()
+        # Arrivals that fell due while the previous publish was in flight go out together.
+        due = 0
+        while next_arrival_at <= now:
+            due += 1
+            next_arrival_at += source.expovariate(case.arrival_rate)
+        await broker.publish_batch(*[now] * due, queue=QUEUE)
+
+
+def summarize(
+    case: Case, recorder: RecordingClient, start: float, end: float
+) -> dict[str, float]:
+    def in_window(moment: float) -> bool:
+        return start <= moment < end
+
+    def mean_count(intervals: Iterable[tuple[float, float]]) -> float:
+        overlaps = (min(stop, end) - max(begin, start) for begin, stop in intervals)
+        return sum(overlap for overlap in overlaps if overlap > 0) / (end - start)
+
+    traces = recorder.traces.values()
+    processed = sum(in_window(trace.finished_at) for trace in traces)
+    fetches = [call for call in recorder.fetches if in_window(call.started_at)]
+    flushes = [call for call in recorder.flushes if in_window(call.started_at)]
+    metrics = {
+        "msg/s": processed / (end - start),
+        "util": mean_count((trace.started_at, trace.finished_at) for trace in traces)
+        / case.workers,
+        "fetch/1k": 1000 * len(fetches) / processed,
+        "avg fetch": statistics.fmean(call.size for call in fetches if call.size),
+        "fetch ms": 1000 * statistics.fmean(call.latency for call in fetches),
+        "flush/1k": 1000 * len(flushes) / processed,
+        "avg flush": statistics.fmean(call.size for call in flushes),
+        "flush ms": 1000 * statistics.fmean(call.latency for call in flushes),
+        "pending": mean_count((trace.fetched_at, trace.started_at) for trace in traces),
+        "unpersisted": mean_count(
+            (trace.fetched_at, trace.persisted_at) for trace in traces
+        ),
+        "wait ms": math.nan,
+        "p99 ms": math.nan,
+    }
+    if case.arrival_rate:
+        waits = [
+            trace.started_at - trace.published_at
+            for trace in traces
+            if in_window(trace.started_at)
+        ]
+        metrics["wait ms"] = 1000 * statistics.fmean(waits)
+        metrics["p99 ms"] = 1000 * statistics.quantiles(waits, n=100)[-1]
+    return metrics
+
+
+def format_row(label: str, cells: dict[str, str], label_width: int) -> str:
+    return f"{label:<{label_width}}" + "".join(
+        f"{cell:>{max(len(column), 6) + 2}}" for column, cell in cells.items()
+    )
+
+
+def format_metric(column: str, value: float) -> str:
+    if math.isnan(value):
+        return "-"
+    return {"msg/s": "{:,.0f}", "util": "{:.0%}"}.get(column, "{:.1f}").format(value)
+
+
+async def run_cases(cases: dict[str, Case], client_kind: ClientKind, url: str) -> None:
+    label_width = max(map(len, cases)) + 2
+    for index, (name, case) in enumerate(cases.items()):
+        metrics = await run_case(case, client_kind, url)
+        if index == 0:
+            print(format_row("case", {column: column for column in metrics}, label_width))
+        cells = {
+            column: format_metric(column, value) for column, value in metrics.items()
+        }
+        print(format_row(name, cells, label_width), flush=True)
+
+
+cli = typer.Typer(add_completion=False, pretty_exceptions_show_locals=False)
+CaseName = Enum("CaseName", {name: name for name in CASES}, type=str)
+
+
+@cli.command(help=__doc__)
+def main(
+    cases: Annotated[
+        list[CaseName] | None,
+        typer.Argument(help="Cases to run, all by default.", show_default=False),
+    ] = None,
+    client: ClientKind = ClientKind.FAKE,
+    url: Annotated[
+        str | None,
+        typer.Option(
+            help="SQLAlchemy async database URL, a temporary SQLite file by default."
+        ),
+    ] = None,
+    **overrides: Any,
+) -> None:
+    overrides = {name: value for name, value in overrides.items() if value is not None}
+    selected_cases = {
+        name.value: dataclasses.replace(CASES[name.value], **overrides)
+        for name in cases or CaseName
+    }
+    logging.basicConfig(level=logging.WARNING)
+    with tempfile.TemporaryDirectory() as directory:
+        url = url or f"sqlite+aiosqlite:///{directory}/benchmark.db"
+        print(f"client={client.value} url={make_url(url)} overrides={overrides}")
+        asyncio.run(run_cases(selected_cases, client, url))
+
+
+# Typer reads options from the signature, so this turns every Case field into one.
+main.__signature__ = inspect.signature(main).replace(
+    parameters=[
+        *list(inspect.signature(main).parameters.values())[:-1],
+        *(
+            inspect.Parameter(
+                field.name,
+                inspect.Parameter.KEYWORD_ONLY,
+                default=None,
+                annotation=Annotated[
+                    field.type | None,
+                    typer.Option(
+                        f"--{field.name.strip('_').replace('_', '-')}",
+                        rich_help_panel="Case overrides",
+                    ),
+                ],
+            )
+            for field in dataclasses.fields(Case)
+        ),
+    ]
+)
+
+
+if __name__ == "__main__":
+    cli()

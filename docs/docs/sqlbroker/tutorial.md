@@ -107,20 +107,27 @@ The broker's and publisher's `.publish_batch()` methods insert all messages in a
 - **`queues`** — List of queue names to consume from.
 - **`max_workers`** (default: `1`) — Number of concurrent handler coroutines.
 - **`retry_strategy`** (default: `NoRetryStrategy()`) — Called to determine if and how soon a [Nacked](#nack){.internal-link} message is retried.
+- **`ack_policy`** (default: `REJECT_ON_ERROR`) — [`AckPolicy`](#automatic-via-ackpolicy){.internal-link} that controls acknowledgement behavior.
 - **`fetch_size`** — Maximum number of messages to fetch in a single batch. A fetch's actual limit might be lower if either the acquired-but-not-yet-processed or acquired-but-not-yet-persisted set has less free capacity.
+- **`max_fetch_interval`** — Maximum interval between consecutive fetches.
+- **`min_fetch_interval`** (default: `None`) — Minimum interval between consecutive fetches. `None` imposes no minimum. If the last fetch was full (returned as many messages as the fetch's limit), the next fetch happens after both (i) minimum fetch interval has passed, and (ii) capacity equal to the fetch batch size has freed up in both the acquired-but-not-yet-processed and acquired-but-not-yet-persisted sets.
 - **`max_not_processed_factor`** (default: `1.5`) — Multiplier for `fetch_size` to cap the size of the set of acquired-but-not-yet-processed messages.
 - **`max_not_persisted_factor`** (default: `2.0`) — Multiplier for `fetch_size` to cap the size of the set of acquired messages whose state has not yet been persisted to the database. Since this set always contains the acquired-but-not-yet-processed one, setting it below `max_not_processed_factor` makes the latter have no effect and emits a warning.
-- **`min_fetch_interval`** (default: `max_fetch_interval`) — Minimum interval between consecutive fetches. If the last fetch was full (returned as many messages as the fetch's limit), the next fetch happens after both (i) minimum fetch interval has passed, and (ii) capacity equal to the fetch batch size has freed up in both the acquired-but-not-yet-processed and acquired-but-not-yet-persisted sets.
-- **`max_fetch_interval`** — Maximum interval between consecutive fetches.
 - **`max_flush_interval`** — Maximum interval between flushes of processed message state to the database.
 - **`min_flush_interval`** (default: `0`) — Minimum interval after the first processed message before processed message state is flushed to the database.
-- **`early_capacity_flush_factor`** (default: `0.5`) — Fraction of the gap between the queued-message target and the fetch threshold. A persistence capacity deficit at least this large flushes processed message state before `max_flush_interval`.
 - **`release_stuck_interval`** (default: `60`) — Interval between checks for stuck [`PROCESSING`](#message-lifecycle){.internal-link} messages in the subscriber's queues.
 - **`release_stuck_timeout`** (default: `60 * 10`) — Interval since `acquired_at` after which a [`PROCESSING`](#message-lifecycle){.internal-link} message in the subscriber's queues is considered stuck and is released back to [`PENDING`](#message-lifecycle){.internal-link}.
 - **`max_deliveries`** (default: `None`) — Maximum number of deliveries allowed for a message for [poison message protection](../sqlbroker/design.md#poison-message-protection){.internal-link}. If set, messages that have reached this limit are [Rejected](#reject){.internal-link} without processing. Note that this might violate at-least-once processing semantics.
-- **`ack_policy`** (default: `REJECT_ON_ERROR`) — [`AckPolicy`](#automatic-via-ackpolicy){.internal-link} that controls acknowledgement behavior.
 - **`retain_in_archive_on_ack`** (default: `True`) — [Acked](#ack){.internal-link} messages, in addition to being removed from the primary table, are also persisted in the archive table. Requires the broker to define an archive table (`message_archive_table_name`).
 - **`retain_in_archive_on_reject`** (default: `True`) — [Rejected](#reject){.internal-link} messages, in addition to being removed from the primary table, are also persisted in the archive table, where they serve as a [dead-letter queue](../sqlbroker/design.md#dead-letter-queue){.internal-link}. Requires the broker to define an archive table (`message_archive_table_name`).
+- **`_fetch_backoff_seed`** (default: `0.01`) — Initial interval after a fetch that returns no messages. Later empty fetches wait longer, up to `max_fetch_interval`.
+- **`_fetch_backoff_factor`** (default: `2`) — Multiplier applied to the interval after each fetch that returns no messages, up to `max_fetch_interval`.
+- **`_publication_rate_stale_after_factor`** (default: `4`) — Multiplier for `max_fetch_interval` after which a publication-rate estimate is discarded. The effective limit is at least 1 second.
+- **`_publication_rate_half_life_factor`** (default: `1`) — Multiplier for `max_fetch_interval` used as the half-life of the publication-rate estimate. The effective half-life is at least 1 second.
+- **`_min_expected_fetch_size`** (default: `1`) — Number of messages a publication-rate estimate aims to accumulate before the next fetch. The resulting interval does not exceed `max_fetch_interval`.
+- **`_latency_averaging_window`** (default: `20`) — Number of samples in the moving average of fetch latency, flush latency, and handler duration.
+- **`_early_capacity_flush_factor`** (default: `0.5`) — Fraction of the gap between the queued-message target and the fetch threshold. A persistence capacity deficit at least this large flushes processed message state before `max_flush_interval`.
+- **`_max_flushable_count_to_fetch_size_factor`** (default: `1`) — Multiplier for `fetch_size`. Processed message state is flushed before `max_flush_interval` once the number of messages waiting to be flushed reaches `fetch_size` multiplied by this factor. `None` disables this trigger.
 
 #### Handler parameters
 
@@ -242,7 +249,7 @@ Set `batch=True` to call the handler once per group of messages rather than once
 
 - **`batch`** (default: `False`) — Call the handler once per group of messages rather than once per message. Requires `max_workers=1`.
 - **`batch_max_records`** (default: `fetch_size`) — Maximum number of messages in a single handler batch. Must not exceed `fetch_size` multiplied by either `max_not_processed_factor` or `max_not_persisted_factor`.
-- **`batch_max_accumulation_timeout_factor`** (default: `0`) — Multiplier for `max_fetch_interval` used to determine the batch accumulation timeout. The effective timeout is `max_fetch_interval * batch_max_accumulation_timeout_factor + 5 ms`. The accumulation timer starts when the first message arrives. Messages are collected until either `batch_max_records` is reached or the timer expires.
+- **`_batch_max_accumulation_timeout_factor`** (default: `0`) — Multiplier for `max_fetch_interval` used to determine the batch accumulation timeout. The effective timeout is `max_fetch_interval * _batch_max_accumulation_timeout_factor + 5 ms`. The accumulation timer starts when the first message arrives. Messages are collected until either `batch_max_records` is reached or the timer expires.
 
 #### Handler parameters
 

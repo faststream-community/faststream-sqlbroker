@@ -68,7 +68,10 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
         self._release_stuck_interval = config.release_stuck_interval
         self._max_flush_interval = config.max_flush_interval
         self._min_flush_interval = config.min_flush_interval
-        self._early_capacity_flush_factor = config.early_capacity_flush_factor
+        self._early_capacity_flush_factor = config._early_capacity_flush_factor
+        self._max_flushable_count_to_fetch_size_factor = (
+            config._max_flushable_count_to_fetch_size_factor
+        )
 
         self._fetch_size = config.fetch_size
         self._max_not_processed_count = int(
@@ -88,6 +91,16 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
 
         self._refill_threshold_margin = 0
         self._max_refill_target_to_threshold_factor = 2
+        self._fetch_backoff_seed = config._fetch_backoff_seed
+        self._fetch_backoff_factor = config._fetch_backoff_factor
+        self._publication_rate_stale_after_factor = (
+            config._publication_rate_stale_after_factor
+        )
+        self._publication_rate_half_life_factor = (
+            config._publication_rate_half_life_factor
+        )
+        self._min_expected_fetch_size = config._min_expected_fetch_size
+        self._latency_averaging_window = config._latency_averaging_window
 
         self._pending_queue = asyncio.Queue[SqlBrokerInnerMessage]()
         self._flushable_queue: list[SqlBrokerInnerMessage] = []
@@ -99,9 +112,18 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
         self._tasks: list[asyncio.Task[Any]] = []
         self._referenced_tasks: list[asyncio.Task[Any]] = []
 
-        self._timers = self.Timers(consumption_concurrency=self._worker_count)
+        self._timers = self.Timers(
+            consumption_concurrency=self._worker_count,
+            averaging_window=self._latency_averaging_window,
+        )
         self._fetch_schedule = self.FetchSchedule(
-            self._min_fetch_interval, self._max_fetch_interval
+            minimum_interval=self._min_fetch_interval,
+            maximum_interval=self._max_fetch_interval,
+            backoff_seed=self._fetch_backoff_seed,
+            backoff_factor=self._fetch_backoff_factor,
+            stale_after_factor=self._publication_rate_stale_after_factor,
+            half_life_factor=self._publication_rate_half_life_factor,
+            min_expected_fetch_size=self._min_expected_fetch_size,
         )
 
     @property
@@ -121,9 +143,18 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
         self._check_if_may_fetch_event.clear()
         self._check_if_may_flush_event.clear()
         self._flushable_since = None
-        self._timers = self.Timers(consumption_concurrency=self._worker_count)
+        self._timers = self.Timers(
+            consumption_concurrency=self._worker_count,
+            averaging_window=self._latency_averaging_window,
+        )
         self._fetch_schedule = self.FetchSchedule(
-            self._min_fetch_interval, self._max_fetch_interval
+            minimum_interval=self._min_fetch_interval,
+            maximum_interval=self._max_fetch_interval,
+            backoff_seed=self._fetch_backoff_seed,
+            backoff_factor=self._fetch_backoff_factor,
+            stale_after_factor=self._publication_rate_stale_after_factor,
+            half_life_factor=self._publication_rate_half_life_factor,
+            min_expected_fetch_size=self._min_expected_fetch_size,
         )
         self._not_processed_count = 0
         self._not_persisted_count = 0
@@ -356,9 +387,14 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
             reactive_capacity_deficit = (
                 self._pending_count <= self._refill_threshold and capacity_deficit > 0
             )
+            flushable_count_limit_reached = (
+                self._max_flushable_count_to_fetch_size_factor is not None
+                and self._flushable_count
+                >= self._max_flushable_count_to_fetch_size_factor * self._fetch_size
+            )
             if (
                 max_timeout <= 0
-                or self._flushable_count >= self._fetch_size
+                or flushable_count_limit_reached
                 or proactive_capacity_deficit
                 or reactive_capacity_deficit
             ):
@@ -590,7 +626,7 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
         def __init__(
             self,
             consumption_concurrency: int,
-            averaging_window: int = 20,
+            averaging_window: int,
         ) -> None:
             self._consumption_concurrency = consumption_concurrency
             self._consumption_time_averager = self.EWMA.from_window(
@@ -689,17 +725,19 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
     class FetchSchedule:
         def __init__(
             self,
-            minimum_interval: float,
+            minimum_interval: float | None,
             maximum_interval: float,
-            backoff_seed: float = 0.01,
-            backoff_factor: float = 2,
-            stale_after_factor: float = 4,
-            half_life_factor: float = 1,
-            min_expected_fetch_size: int = 1,
+            backoff_seed: float,
+            backoff_factor: float,
+            stale_after_factor: float,
+            half_life_factor: float,
+            min_expected_fetch_size: int,
         ) -> None:
             self.next_fetch_at = 0.0
 
-            self._minimum_interval = minimum_interval
+            self._minimum_interval = (
+                0.0 if minimum_interval is None else minimum_interval
+            )
             self._maximum_interval = maximum_interval
             self._backoff_seed = backoff_seed
             self._backoff_factor = backoff_factor
@@ -751,7 +789,7 @@ class SqlBrokerBatchSubscriber(SqlBrokerSubscriber):
         self._batch_max_records = config.batch_max_records
         self._processing_count = 0
         self._batch_timeout = (
-            config.max_fetch_interval * config.batch_max_accumulation_timeout_factor
+            config.max_fetch_interval * config._batch_max_accumulation_timeout_factor
             + 0.005
         )
 
