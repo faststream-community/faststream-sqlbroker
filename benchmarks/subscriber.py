@@ -1,4 +1,4 @@
-r"""Subscriber throughput and flow-control benchmark.
+"""Subscriber throughput and flow-control benchmark.
 
 Runs a real SqlBroker subscriber in real time. Its client is either a fake one,
 which keeps messages in memory and sleeps for the configured fetch and flush
@@ -28,7 +28,6 @@ time for arrivals:
 
 import asyncio
 import collections
-import dataclasses
 import inspect
 import itertools
 import logging
@@ -38,6 +37,7 @@ import statistics
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Iterable, Sequence
+from dataclasses import dataclass, fields, replace
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Annotated, Any, NamedTuple
@@ -85,7 +85,7 @@ WORK_TABLE = Table(
 )
 
 
-@dataclasses.dataclass
+@dataclass
 class Case:
     workers: int = 10
     fetch_size: int = 100
@@ -215,7 +215,7 @@ class Call(NamedTuple):
     size: int
 
 
-@dataclasses.dataclass
+@dataclass
 class Trace:
     fetched_at: float
     published_at: float = math.nan
@@ -449,7 +449,7 @@ def main(
 ) -> None:
     overrides = {name: value for name, value in overrides.items() if value is not None}
     selected_cases = {
-        name.value: dataclasses.replace(CASES[name.value], **overrides)
+        name.value: replace(CASES[name.value], **overrides)
         for name in cases or CaseName
     }
     logging.basicConfig(level=logging.WARNING)
@@ -476,7 +476,7 @@ main.__signature__ = inspect.signature(main).replace(
                     ),
                 ],
             )
-            for field in dataclasses.fields(Case)
+            for field in fields(Case)
         ),
     ]
 )

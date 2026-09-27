@@ -483,7 +483,7 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
         try:
             await self._client.retry(to_update_in_primary)
             self._not_persisted_count -= len(to_update_in_primary)
-            self._check_if_may_fetch_or_flush()
+            self._check_if_may_fetch_event.set()
         except:
             self._restore_results(messages, flushable_since)
             raise
@@ -491,7 +491,7 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
         try:
             await self._client.archive(to_save_in_archive, to_delete_from_primary)
             self._not_persisted_count -= len(to_delete_from_primary)
-            self._check_if_may_fetch_or_flush()
+            self._check_if_may_fetch_event.set()
         except:
             self._restore_results(to_delete_from_primary, flushable_since)
             raise
