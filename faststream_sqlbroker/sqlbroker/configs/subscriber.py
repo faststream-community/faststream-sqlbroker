@@ -134,6 +134,26 @@ class SqlBrokerSubscriberConfig(SubscriberUsecaseConfig):
                 stacklevel=4,
             )
 
+        intervals = [
+            name
+            for name, value in (
+                ("min_fetch_interval", self.min_fetch_interval),
+                ("min_flush_interval", self.min_flush_interval),
+            )
+            if value
+        ]
+        if intervals:
+            described = (
+                intervals[0]
+                if len(intervals) == 1
+                else f"{intervals[0]} and {intervals[1]}"
+            )
+            warnings.warn(
+                f"Be aware that nonzero {described} might degrade performance.",
+                UserWarning,
+                stacklevel=4,
+            )
+
     @property
     def ack_policy(self) -> AckPolicy:
         if self._ack_policy is EMPTY:

@@ -172,7 +172,8 @@ class SqlBrokerRoute(SubscriberRoute):
                 the fetch's limit), the next fetch happens after both (i) minimum
                 fetch interval has passed, and (ii) capacity equal to the fetch
                 batch size has freed up in both the acquired-but-not-yet-processed
-                and acquired-but-not-yet-persisted sets.
+                and acquired-but-not-yet-persisted sets. A nonzero value might
+                degrade performance and emits a warning.
             max_not_processed_factor:
                 Multiplier for `fetch_size` to cap the size of the set of
                 acquired-but-not-yet-processed messages.
@@ -187,7 +188,8 @@ class SqlBrokerRoute(SubscriberRoute):
                 Maximum interval between flushes of processed message state to the database.
             min_flush_interval:
                 Minimum interval after the first processed message before processed
-                message state is flushed to the database.
+                message state is flushed to the database. A nonzero value might
+                degrade performance and emits a warning.
             release_stuck_interval:
                 Interval between checks for stuck `PROCESSING` messages in the
                 subscriber's queues.

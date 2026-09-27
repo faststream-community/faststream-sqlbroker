@@ -387,3 +387,49 @@ async def test_fail_on_unsupported_schema_version() -> None:
 
     with pytest.raises(SetupError, match="Unsupported SqlBroker schema version"):
         await broker.connect()
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize(
+    ("min_fetch_interval", "min_flush_interval", "expected"),
+    (
+        (None, 0, None),
+        (0, 0, None),
+        (0.1, 0, "nonzero min_fetch_interval might degrade performance"),
+        (None, 0.1, "nonzero min_flush_interval might degrade performance"),
+        (
+            0.1,
+            0.1,
+            "nonzero min_fetch_interval and min_flush_interval might degrade performance",
+        ),
+    ),
+)
+async def test_warn_nonzero_min_intervals(
+    broker: SqlBroker,
+    min_fetch_interval: float | None,
+    min_flush_interval: float,
+    expected: str | None,
+) -> None:
+    if expected is None:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            broker.subscriber(
+                queues=["test"],
+                max_fetch_interval=1.0,
+                min_fetch_interval=min_fetch_interval,
+                fetch_size=10,
+                max_flush_interval=0.1,
+                min_flush_interval=min_flush_interval,
+            )
+        assert caught == []
+        return
+
+    with pytest.warns(UserWarning, match=expected):
+        broker.subscriber(
+            queues=["test"],
+            max_fetch_interval=1.0,
+            min_fetch_interval=min_fetch_interval,
+            fetch_size=10,
+            max_flush_interval=0.1,
+            min_flush_interval=min_flush_interval,
+        )

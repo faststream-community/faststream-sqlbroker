@@ -80,8 +80,6 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
         self._max_not_persisted_count = int(
             config.fetch_size * config.max_not_persisted_factor
         )
-        self._not_processed_count = 0
-        self._not_persisted_count = 0
         self.graceful_timeout = self._outer_config.graceful_timeout
         self._release_stuck_timeout = config.release_stuck_timeout
         self._max_deliveries = config.max_deliveries
@@ -102,47 +100,19 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
         self._min_expected_fetch_size = config._min_expected_fetch_size
         self._latency_averaging_window = config._latency_averaging_window
 
-        self._pending_queue = asyncio.Queue[SqlBrokerInnerMessage]()
         self._flushable_queue: list[SqlBrokerInnerMessage] = []
         self._stop_event = asyncio.Event()
         self._check_if_may_fetch_event = asyncio.Event()
         self._check_if_may_flush_event = asyncio.Event()
-        self._flushable_since: float | None = None
-
         self._tasks: list[asyncio.Task[Any]] = []
         self._referenced_tasks: list[asyncio.Task[Any]] = []
+        self._reset_runtime_state()
 
-        self._timers = self.Timers(
-            consumption_concurrency=self._worker_count,
-            averaging_window=self._latency_averaging_window,
-        )
-        self._fetch_schedule = self.FetchSchedule(
-            minimum_interval=self._min_fetch_interval,
-            maximum_interval=self._max_fetch_interval,
-            backoff_seed=self._fetch_backoff_seed,
-            backoff_factor=self._fetch_backoff_factor,
-            stale_after_factor=self._publication_rate_stale_after_factor,
-            half_life_factor=self._publication_rate_half_life_factor,
-            min_expected_fetch_size=self._min_expected_fetch_size,
-        )
-
-    @property
-    def _client(self) -> SqlBrokerBaseClient:
-        return cast("SqlBrokerBaseClient", self.config._outer_config.client)
-
-    @property
-    def _queues(self) -> list[str]:
-        return [f"{self._outer_config.prefix}{q}" for q in self.config.queues]
-
-    @property
-    def _logger(self) -> "LoggerProto | None":
-        return self._outer_config.logger.logger.logger
-
-    async def start(self) -> None:
+    def _reset_runtime_state(self) -> None:
         self._stop_event.clear()
         self._check_if_may_fetch_event.clear()
         self._check_if_may_flush_event.clear()
-        self._flushable_since = None
+        self._flushable_since: float | None = None
         self._timers = self.Timers(
             consumption_concurrency=self._worker_count,
             averaging_window=self._latency_averaging_window,
@@ -161,6 +131,21 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
         self._flushable_queue.clear()
         self._pending_queue = asyncio.Queue[SqlBrokerInnerMessage]()
         self._tasks.clear()
+
+    @property
+    def _client(self) -> SqlBrokerBaseClient:
+        return cast("SqlBrokerBaseClient", self.config._outer_config.client)
+
+    @property
+    def _queues(self) -> list[str]:
+        return [f"{self._outer_config.prefix}{q}" for q in self.config.queues]
+
+    @property
+    def _logger(self) -> "LoggerProto | None":
+        return self._outer_config.logger.logger.logger
+
+    async def start(self) -> None:
+        self._reset_runtime_state()
 
         for _ in range(self._worker_count):
             self.add_task(self._worker_loop)
