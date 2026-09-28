@@ -196,7 +196,7 @@ async def test_zero_refill_gap_only_flushes_for_actual_pressure(
     flush_subscriber: SqlBrokerSubscriber, persistence_limit: int, should_flush: bool
 ) -> None:
     flush_subscriber._worker_count = 100
-    flush_subscriber._max_refill_target_to_threshold_factor = 1
+    flush_subscriber._min_refill_target_to_threshold_factor = 1
     flush_subscriber._max_not_persisted_count = persistence_limit
     _set_messages(flush_subscriber, 99, 0, 1)
 

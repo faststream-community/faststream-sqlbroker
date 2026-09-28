@@ -17,6 +17,7 @@ from faststream_sqlbroker.sqlbroker.broker.registrator import (
     BATCH_DEFAULT,
     BATCH_MAX_ACCUMULATION_TIMEOUT_FACTOR_DEFAULT,
     BATCH_MAX_RECORDS_DEFAULT,
+    DEFAULT_REFILL_THRESHOLD_TO_WORKER_COUNT_FACTOR_DEFAULT,
     EARLY_CAPACITY_FLUSH_FACTOR_DEFAULT,
     FETCH_BACKOFF_FACTOR_DEFAULT,
     FETCH_BACKOFF_SEED_DEFAULT,
@@ -28,10 +29,12 @@ from faststream_sqlbroker.sqlbroker.broker.registrator import (
     MAX_WORKERS_DEFAULT,
     MIN_EXPECTED_FETCH_SIZE_DEFAULT,
     MIN_FLUSH_INTERVAL_DEFAULT,
+    MIN_REFILL_TARGET_TO_THRESHOLD_FACTOR_DEFAULT,
     PUBLICATION_RATE_HALF_LIFE_FACTOR_DEFAULT,
     PUBLICATION_RATE_STALE_AFTER_FACTOR_DEFAULT,
     RELEASE_STUCK_INTERVAL_DEFAULT,
     RELEASE_STUCK_TIMEOUT_DEFAULT,
+    REFILL_THRESHOLD_MARGIN_DEFAULT,
     RETAIN_IN_ARCHIVE_ON_ACK_DEFAULT,
     RETAIN_IN_ARCHIVE_ON_REJECT_DEFAULT,
     RETRY_STRATEGY_DEFAULT,
@@ -128,6 +131,13 @@ class SqlBrokerRoute(SubscriberRoute):
         ),
         _min_expected_fetch_size: int = MIN_EXPECTED_FETCH_SIZE_DEFAULT,
         _latency_averaging_window: int = LATENCY_AVERAGING_WINDOW_DEFAULT,
+        _default_refill_threshold_to_worker_count_factor: float = (
+            DEFAULT_REFILL_THRESHOLD_TO_WORKER_COUNT_FACTOR_DEFAULT
+        ),
+        _refill_threshold_margin: int = REFILL_THRESHOLD_MARGIN_DEFAULT,
+        _min_refill_target_to_threshold_factor: int = (
+            MIN_REFILL_TARGET_TO_THRESHOLD_FACTOR_DEFAULT
+        ),
         _early_capacity_flush_factor: float = EARLY_CAPACITY_FLUSH_FACTOR_DEFAULT,
         _max_flushable_count_to_fetch_size_factor: float | None = (
             MAX_FLUSHABLE_COUNT_TO_FETCH_SIZE_FACTOR_DEFAULT
@@ -238,6 +248,17 @@ class SqlBrokerRoute(SubscriberRoute):
             _latency_averaging_window:
                 Number of samples in the moving average of fetch latency, flush
                 latency, and handler duration.
+            _default_refill_threshold_to_worker_count_factor:
+                Multiplier for `max_workers` that sets the fetch threshold until the
+                first handler duration is measured. A fetch is triggered once the
+                number of queued messages drops to the threshold.
+            _refill_threshold_margin:
+                Number of messages added to the fetch threshold after the first
+                handler duration is measured. The measured threshold is how many
+                messages are consumed during a fetch and a flush, plus this margin.
+            _min_refill_target_to_threshold_factor:
+                The fetch threshold does not exceed the queued-message target divided
+                by this factor.
             _early_capacity_flush_factor:
                 Fraction of the gap between the queued-message target and the fetch
                 threshold. A persistence capacity deficit at least this large flushes
@@ -288,6 +309,11 @@ class SqlBrokerRoute(SubscriberRoute):
             _publication_rate_half_life_factor=_publication_rate_half_life_factor,
             _min_expected_fetch_size=_min_expected_fetch_size,
             _latency_averaging_window=_latency_averaging_window,
+            _default_refill_threshold_to_worker_count_factor=(
+                _default_refill_threshold_to_worker_count_factor
+            ),
+            _refill_threshold_margin=_refill_threshold_margin,
+            _min_refill_target_to_threshold_factor=_min_refill_target_to_threshold_factor,
             _early_capacity_flush_factor=_early_capacity_flush_factor,
             _max_flushable_count_to_fetch_size_factor=(
                 _max_flushable_count_to_fetch_size_factor

@@ -126,6 +126,9 @@ The broker's and publisher's `.publish_batch()` methods insert all messages in a
 - **`_publication_rate_half_life_factor`** (default: `1`) — Multiplier for `max_fetch_interval` used as the half-life of the publication-rate estimate. The effective half-life is at least 1 second.
 - **`_min_expected_fetch_size`** (default: `1`) — Number of messages a publication-rate estimate aims to accumulate before the next fetch. The resulting interval does not exceed `max_fetch_interval`.
 - **`_latency_averaging_window`** (default: `20`) — Number of samples in the moving average of fetch latency, flush latency, and handler duration.
+- **`_default_refill_threshold_to_worker_count_factor`** (default: `2`) — Multiplier for `max_workers` that sets the fetch threshold until the first handler duration is measured. A fetch is triggered once the number of queued messages drops to the threshold.
+- **`_refill_threshold_margin`** (default: `0`) — Number of messages added to the fetch threshold after the first handler duration is measured. The measured threshold is how many messages are consumed during a fetch and a flush, plus this margin.
+- **`_min_refill_target_to_threshold_factor`** (default: `2`) — The fetch threshold does not exceed the queued-message target divided by this factor.
 - **`_early_capacity_flush_factor`** (default: `0.5`) — Fraction of the gap between the queued-message target and the fetch threshold. A persistence capacity deficit at least this large flushes processed message state before `max_flush_interval`.
 - **`_max_flushable_count_to_fetch_size_factor`** (default: `1`) — Multiplier for `fetch_size`. Processed message state is flushed before `max_flush_interval` once the number of messages waiting to be flushed reaches `fetch_size` multiplied by this factor. `None` disables this trigger.
 

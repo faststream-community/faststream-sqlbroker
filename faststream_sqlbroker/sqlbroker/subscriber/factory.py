@@ -44,6 +44,9 @@ def create_subscriber(
     _publication_rate_half_life_factor: float,
     _min_expected_fetch_size: int,
     _latency_averaging_window: int,
+    _default_refill_threshold_to_worker_count_factor: float,
+    _refill_threshold_margin: int,
+    _min_refill_target_to_threshold_factor: int,
     _early_capacity_flush_factor: float,
     _max_flushable_count_to_fetch_size_factor: float | None,
     _batch_max_accumulation_timeout_factor: float,
@@ -75,6 +78,11 @@ def create_subscriber(
         _publication_rate_half_life_factor=_publication_rate_half_life_factor,
         _min_expected_fetch_size=_min_expected_fetch_size,
         _latency_averaging_window=_latency_averaging_window,
+        _default_refill_threshold_to_worker_count_factor=(
+            _default_refill_threshold_to_worker_count_factor
+        ),
+        _refill_threshold_margin=_refill_threshold_margin,
+        _min_refill_target_to_threshold_factor=_min_refill_target_to_threshold_factor,
         _early_capacity_flush_factor=_early_capacity_flush_factor,
         _max_flushable_count_to_fetch_size_factor=(
             _max_flushable_count_to_fetch_size_factor

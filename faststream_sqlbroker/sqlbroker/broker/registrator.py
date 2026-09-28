@@ -20,26 +20,29 @@ if TYPE_CHECKING:
 
 MAX_WORKERS_DEFAULT = 1
 RETRY_STRATEGY_DEFAULT: RetryStrategyProto = NoRetryStrategy()
+ACK_POLICY_DEFAULT = AckPolicy.REJECT_ON_ERROR
 MAX_NOT_PROCESSED_FACTOR_DEFAULT = 1.5
 MAX_NOT_PERSISTED_FACTOR_DEFAULT = 2.0
 MIN_FLUSH_INTERVAL_DEFAULT = 0
-EARLY_CAPACITY_FLUSH_FACTOR_DEFAULT = 0.5
-MAX_FLUSHABLE_COUNT_TO_FETCH_SIZE_FACTOR_DEFAULT: float | None = 1
+RELEASE_STUCK_INTERVAL_DEFAULT = 60
+RELEASE_STUCK_TIMEOUT_DEFAULT = 60 * 10
+MAX_DELIVERIES_DEFAULT: int | None = None
+BATCH_DEFAULT = False
+BATCH_MAX_RECORDS_DEFAULT: int | None = None
+RETAIN_IN_ARCHIVE_ON_ACK_DEFAULT = True
+RETAIN_IN_ARCHIVE_ON_REJECT_DEFAULT = True
 FETCH_BACKOFF_SEED_DEFAULT = 0.01
 FETCH_BACKOFF_FACTOR_DEFAULT = 2
 PUBLICATION_RATE_STALE_AFTER_FACTOR_DEFAULT = 4
 PUBLICATION_RATE_HALF_LIFE_FACTOR_DEFAULT = 1
 MIN_EXPECTED_FETCH_SIZE_DEFAULT = 1
 LATENCY_AVERAGING_WINDOW_DEFAULT = 20
-RELEASE_STUCK_INTERVAL_DEFAULT = 60
-RELEASE_STUCK_TIMEOUT_DEFAULT = 60 * 10
-MAX_DELIVERIES_DEFAULT: int | None = None
-BATCH_DEFAULT = False
-BATCH_MAX_RECORDS_DEFAULT: int | None = None
+DEFAULT_REFILL_THRESHOLD_TO_WORKER_COUNT_FACTOR_DEFAULT = 2
+REFILL_THRESHOLD_MARGIN_DEFAULT = 0
+MIN_REFILL_TARGET_TO_THRESHOLD_FACTOR_DEFAULT = 2
+EARLY_CAPACITY_FLUSH_FACTOR_DEFAULT = 0.5
+MAX_FLUSHABLE_COUNT_TO_FETCH_SIZE_FACTOR_DEFAULT: float | None = 1
 BATCH_MAX_ACCUMULATION_TIMEOUT_FACTOR_DEFAULT = 0
-ACK_POLICY_DEFAULT = AckPolicy.REJECT_ON_ERROR
-RETAIN_IN_ARCHIVE_ON_ACK_DEFAULT = True
-RETAIN_IN_ARCHIVE_ON_REJECT_DEFAULT = True
 
 
 class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
@@ -75,6 +78,13 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
         ),
         _min_expected_fetch_size: int = MIN_EXPECTED_FETCH_SIZE_DEFAULT,
         _latency_averaging_window: int = LATENCY_AVERAGING_WINDOW_DEFAULT,
+        _default_refill_threshold_to_worker_count_factor: float = (
+            DEFAULT_REFILL_THRESHOLD_TO_WORKER_COUNT_FACTOR_DEFAULT
+        ),
+        _refill_threshold_margin: int = REFILL_THRESHOLD_MARGIN_DEFAULT,
+        _min_refill_target_to_threshold_factor: int = (
+            MIN_REFILL_TARGET_TO_THRESHOLD_FACTOR_DEFAULT
+        ),
         _early_capacity_flush_factor: float = EARLY_CAPACITY_FLUSH_FACTOR_DEFAULT,
         _max_flushable_count_to_fetch_size_factor: float | None = (
             MAX_FLUSHABLE_COUNT_TO_FETCH_SIZE_FACTOR_DEFAULT
@@ -180,6 +190,17 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
         _latency_averaging_window:
             Number of samples in the moving average of fetch latency, flush
             latency, and handler duration.
+        _default_refill_threshold_to_worker_count_factor:
+            Multiplier for `max_workers` that sets the fetch threshold until the
+            first handler duration is measured. A fetch is triggered once the
+            number of queued messages drops to the threshold.
+        _refill_threshold_margin:
+            Number of messages added to the fetch threshold after the first
+            handler duration is measured. The measured threshold is how many
+            messages are consumed during a fetch and a flush, plus this margin.
+        _min_refill_target_to_threshold_factor:
+            The fetch threshold does not exceed the queued-message target divided
+            by this factor.
         _early_capacity_flush_factor:
             Fraction of the gap between the queued-message target and the fetch
             threshold. A persistence capacity deficit at least this large flushes
@@ -222,6 +243,11 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
             _publication_rate_half_life_factor=_publication_rate_half_life_factor,
             _min_expected_fetch_size=_min_expected_fetch_size,
             _latency_averaging_window=_latency_averaging_window,
+            _default_refill_threshold_to_worker_count_factor=(
+                _default_refill_threshold_to_worker_count_factor
+            ),
+            _refill_threshold_margin=_refill_threshold_margin,
+            _min_refill_target_to_threshold_factor=_min_refill_target_to_threshold_factor,
             _early_capacity_flush_factor=_early_capacity_flush_factor,
             _max_flushable_count_to_fetch_size_factor=(
                 _max_flushable_count_to_fetch_size_factor

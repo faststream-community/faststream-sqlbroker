@@ -54,6 +54,8 @@ async def test_subscriber_defaults(broker: SqlBroker) -> None:
     assert subscriber.config._publication_rate_half_life_factor == 1
     assert subscriber.config._min_expected_fetch_size == 1
     assert subscriber.config._latency_averaging_window == 20
+    assert subscriber.config._refill_threshold_margin == 0
+    assert subscriber.config._min_refill_target_to_threshold_factor == 2
     assert subscriber.config.max_deliveries is None
     assert subscriber.config._max_flushable_count_to_fetch_size_factor == 1
     assert subscriber.config.release_stuck_interval == 60

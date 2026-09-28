@@ -2,17 +2,21 @@
 
 Runs a real SqlBroker subscriber in real time. Its client is either a fake one,
 which keeps messages in memory and sleeps for the configured fetch and flush
-latencies, or the real one, which talks to the database at --url. Each message's
-handler burns CPU, then awaits a sleep, then inserts rows in one transaction
-on the broker's engine; each part is sized by a case field.
+latencies, or the real one, which talks to the database selected by --database.
+Each message's handler burns CPU, then awaits a sleep, then inserts rows in one
+transaction on the broker's engine; each part is sized by a case field.
 
     uv run python benchmarks/subscriber.py
-    uv run python benchmarks/subscriber.py default db-handler --client real \
-        --url postgresql+asyncpg://broker:<password>@localhost:5432/broker
+    uv run python benchmarks/subscriber.py default db-handler --client real
     uv run python benchmarks/subscriber.py default --workers 20 --handler-queries 1
+    uv run python benchmarks/subscriber.py --key before-change
+    uv run python benchmarks/subscriber.py --compare before-change
 
 Every Case field is also an option that overrides it in all selected cases.
-Jitter kinds: none, uniform (±20%), exp, lognormal (coefficient of variation 0.5).
+--database is postgres (the default), mysql, or sqlite (a temporary file).
+Postgres and MySQL use the URLs from docker-compose.yaml. --url replaces that URL.
+Arrivals are Poisson, and their rate is scaled by an --arrival-jitter sample
+redrawn every --arrival-jitter-period seconds.
 
 Metrics cover the middle 80% of completions for a backlog, or of the publishing
 time for arrivals:
@@ -24,22 +28,29 @@ time for arrivals:
   pending                mean fetched messages not yet picked up by a worker
   unpersisted            mean fetched messages whose final state is not yet flushed
   wait ms, p99 ms        publish to handler start (arrivals only)
+
+Each case's metrics are saved to the --results file under --key, the start time
+by default. The table below the results shows their change from those saved under
+--compare or, by default, from the latest ones with the same client, database,
+--url and case fields.
 """
 
 import asyncio
 import collections
 import inspect
 import itertools
+import json
 import logging
 import math
 import random
 import statistics
 import tempfile
 import time
-from collections.abc import Awaitable, Callable, Iterable, Sequence
-from dataclasses import dataclass, fields, replace
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime, timezone
 from enum import Enum
+from pathlib import Path
 from typing import Annotated, Any, NamedTuple
 
 import typer
@@ -66,6 +77,9 @@ from faststream_sqlbroker.sqlbroker.schema import define_sqlbroker_schema
 QUEUE = "benchmark"
 PUBLISH_CHUNK_SIZE = 1000
 LOGGER = logging.getLogger("benchmark")
+RESULTS_PATH = (
+    Path(__file__).resolve().parents[1] / ".local/benchmark-results/subscriber.json"
+)
 
 SCHEMA = SqlBrokerSchemaConfig(
     message_table_name="benchmark_message", message_archive_table_name=None
@@ -85,6 +99,48 @@ WORK_TABLE = Table(
 )
 
 
+class Database(str, Enum):
+    SQLITE = "sqlite"
+    POSTGRES = "postgres"
+    MYSQL = "mysql"
+
+
+DATABASE_URLS = {
+    Database.POSTGRES: "postgresql+asyncpg://broker:brokerpass@localhost:5432/broker",  # pragma: allowlist secret
+    Database.MYSQL: "mysql+asyncmy://broker:brokerpass@localhost:3306/broker",  # pragma: allowlist secret
+}
+
+
+def database_url(database: Database, directory: str) -> str:
+    if database is Database.SQLITE:
+        return f"sqlite+aiosqlite:///{directory}/benchmark.db"
+    return DATABASE_URLS[database]
+
+
+class Jitter(str, Enum):
+    """Jitter kinds, each a random multiplier with mean 1.
+
+    A sample is drawn for every client call, handler run or arrival period. Under
+    each kind is a typical sorted sample of ten: its 5th, 15th, ..., 95th percentiles.
+
+    none       always 1, e.g. to isolate other sources of variation
+               1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00
+    uniform    ±20%, 90% of samples within 0.82-1.18, e.g. steady handler work
+               0.82 0.86 0.90 0.94 0.98 1.02 1.06 1.10 1.14 1.18
+    exp        coefficient of variation 1, 90% within 0.05-3.0, e.g. memoryless
+               service times or bursty traffic
+               0.05 0.16 0.29 0.43 0.60 0.80 1.05 1.39 1.90 3.00
+    lognormal  coefficient of variation 0.5, 90% within 0.41-1.95, e.g. database
+               latency, skewed toward occasional slow calls
+               0.41 0.55 0.65 0.75 0.84 0.95 1.07 1.23 1.46 1.95
+    """
+
+    NONE = "none"
+    UNIFORM = "uniform"
+    EXP = "exp"
+    LOGNORMAL = "lognormal"
+
+
 @dataclass
 class Case:
     workers: int = 10
@@ -100,16 +156,18 @@ class Case:
     handler_cpu: float = 0.0
     handler_sleep: float = 0.005
     handler_queries: int = 0
-    handler_jitter: str = "uniform"
+    handler_jitter: Jitter = Jitter.UNIFORM
 
     # Fake client only.
     fetch_latency: float = 0.005
     flush_latency: float = 0.005
-    latency_jitter: str = "uniform"
+    latency_jitter: Jitter = Jitter.UNIFORM
 
     # A zero arrival rate drains a backlog of `messages` published before the start.
     messages: int = 10_000
     arrival_rate: float = 0.0
+    arrival_jitter: Jitter = Jitter.NONE
+    arrival_jitter_period: float = 0.5
     duration: float = 10.0
     seed: int = 0
 
@@ -124,22 +182,26 @@ CASES = {
     "slow-db": Case(fetch_latency=0.02, flush_latency=0.02),
     "many-workers": Case(workers=40, handler_sleep=0.02),
     "tight-capacity": Case(max_not_processed_factor=1.25, max_not_persisted_factor=1.25),
-    "jitter": Case(handler_jitter="exp", latency_jitter="lognormal"),
-    "arrivals": Case(arrival_rate=1400, handler_jitter="exp", latency_jitter="lognormal"),
+    "jitter": Case(handler_jitter=Jitter.EXP, latency_jitter=Jitter.LOGNORMAL),
+    "arrivals": Case(
+        arrival_rate=1400, handler_jitter=Jitter.EXP, latency_jitter=Jitter.LOGNORMAL
+    ),
+    "bursty-arrivals": Case(arrival_rate=1000, arrival_jitter=Jitter.EXP),
     "cpu-handler": Case(handler_cpu=0.0002, handler_sleep=0.0048),
-    "db-handler": Case(handler_sleep=0, handler_queries=2, messages=2_000),
+    "db-handler-backlog": Case(handler_sleep=0, handler_queries=2, messages=2_000),
+    "db-handler-arrivals": Case(handler_sleep=0, handler_queries=2, messages=0, arrival_rate=1000, arrival_jitter=Jitter.EXP),
 }
 
 
-def jitter(kind: str, seed: str) -> Callable[[], float]:
-    """Returns a sampler of multipliers with mean 1."""
+def jitter(kind: Jitter, seed: str) -> Callable[[], float]:
+    """Returns a sampler of multipliers of the given kind."""
     source = random.Random(seed)
     lognormal_sigma = math.sqrt(math.log(1 + 0.5**2))  # coefficient of variation 0.5
     return {
-        "none": lambda: 1.0,
-        "uniform": lambda: source.uniform(0.8, 1.2),
-        "exp": lambda: source.expovariate(1),
-        "lognormal": lambda: source.lognormvariate(
+        Jitter.NONE: lambda: 1.0,
+        Jitter.UNIFORM: lambda: source.uniform(0.8, 1.2),
+        Jitter.EXP: lambda: source.expovariate(1),
+        Jitter.LOGNORMAL: lambda: source.lognormvariate(
             -(lognormal_sigma**2) / 2, lognormal_sigma
         ),
     }[kind]
@@ -349,8 +411,8 @@ async def run_case(case: Case, client_kind: ClientKind, url: str) -> dict[str, f
 
 
 async def publish_arrivals(broker: SqlBroker, case: Case, until: float) -> None:
-    source = random.Random(f"{case.seed}:arrivals")
-    next_arrival_at = time.perf_counter()
+    arrivals = arrival_times(case, start=time.perf_counter())
+    next_arrival_at = next(arrivals)
     while next_arrival_at < until:
         await asyncio.sleep(next_arrival_at - time.perf_counter())
         now = time.perf_counter()
@@ -358,8 +420,29 @@ async def publish_arrivals(broker: SqlBroker, case: Case, until: float) -> None:
         due = 0
         while next_arrival_at <= now:
             due += 1
-            next_arrival_at += source.expovariate(case.arrival_rate)
+            next_arrival_at = next(arrivals)
         await broker.publish_batch(*[now] * due, queue=QUEUE)
+
+
+def arrival_times(case: Case, start: float) -> Iterator[float]:
+    """Yields the arrival times of a Poisson process whose rate is redrawn every period.
+
+    Each gap lasts until the rate integrated over it reaches a unit exponential sample,
+    which may take several periods.
+    """
+    source = random.Random(f"{case.seed}:arrivals")
+    rate_jitter = jitter(case.arrival_jitter, f"{case.seed}:arrival-rate")
+    moment = period_end = start
+    rate = 0.0
+    while True:
+        remaining = source.expovariate(1)
+        while remaining >= rate * (period_end - moment):
+            remaining -= rate * (period_end - moment)
+            moment = period_end
+            period_end += case.arrival_jitter_period
+            rate = case.arrival_rate * rate_jitter()
+        moment += remaining / rate
+        yield moment
 
 
 def summarize(
@@ -416,8 +499,71 @@ def format_metric(column: str, value: float) -> str:
     return {"msg/s": "{:,.0f}", "util": "{:.0%}"}.get(column, "{:.1f}").format(value)
 
 
-async def run_cases(cases: dict[str, Case], client_kind: ClientKind, url: str) -> None:
+def format_diff(value: float, baseline: float | None) -> str:
+    if baseline is None or math.isnan(value) or not baseline:
+        return "-"
+    return f"{(value - baseline) / baseline:+.1%}"
+
+
+class Results:
+    """Metrics saved in a JSON file, one record per run key and case, oldest first."""
+
+    def __init__(self, path: Path, key: str, environment: dict[str, str | None]) -> None:
+        self.key = key
+        self._path = path
+        self._environment = environment
+        self._records: list[dict[str, Any]] = (
+            json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+        )
+
+    def has_key(self, key: str) -> bool:
+        return any(record["key"] == key for record in self._records)
+
+    def baseline(self, name: str, case: Case, key: str | None) -> dict[str, Any] | None:
+        """Returns the case's latest record under the key if given, else with its setup."""
+        setup = self._setup(case)
+        matches = [
+            record
+            for record in self._records
+            if record["case"] == name
+            and (record["key"] == key if key else record["setup"] == setup)
+        ]
+        return matches[-1] if matches else None
+
+    def save(self, name: str, case: Case, metrics: dict[str, float]) -> None:
+        self._records = [
+            record
+            for record in self._records
+            if (record["key"], record["case"]) != (self.key, name)
+        ]
+        self._records.append({
+            "key": self.key,
+            "case": name,
+            "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "setup": self._setup(case),
+            "metrics": {
+                column: None if math.isnan(value) else value
+                for column, value in metrics.items()
+            },
+        })
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._path.write_text(json.dumps(self._records, indent=2), encoding="utf-8")
+
+    def _setup(self, case: Case) -> dict[str, Any]:
+        # The round trip turns enum members into the strings that saved records hold.
+        return json.loads(json.dumps({**self._environment, "case": asdict(case)}))
+
+
+async def run_cases(
+    cases: dict[str, Case],
+    client_kind: ClientKind,
+    url: str,
+    results: Results,
+    compare: str | None,
+) -> None:
     label_width = max(map(len, cases)) + 2
+    all_metrics: dict[str, dict[str, float]] = {}
+    baselines: dict[str, dict[str, Any] | None] = {}
     for index, (name, case) in enumerate(cases.items()):
         metrics = await run_case(case, client_kind, url)
         if index == 0:
@@ -426,37 +572,92 @@ async def run_cases(cases: dict[str, Case], client_kind: ClientKind, url: str) -
             column: format_metric(column, value) for column, value in metrics.items()
         }
         print(format_row(name, cells, label_width), flush=True)
+        all_metrics[name] = metrics
+        baselines[name] = results.baseline(name, case, compare)
+        results.save(name, case, metrics)
+
+    print()
+    if not any(baselines.values()):
+        print("No earlier results to compare with.")
+        return
+    columns = {column: column for column in metrics}
+    print(format_row("diff", columns, label_width) + "  vs")
+    for name, metrics in all_metrics.items():
+        baseline = baselines[name] or {"key": "-", "metrics": {}}
+        cells = {
+            column: format_diff(value, baseline["metrics"].get(column))
+            for column, value in metrics.items()
+        }
+        print(format_row(name, cells, label_width) + f"  {baseline['key']}")
 
 
 cli = typer.Typer(add_completion=False, pretty_exceptions_show_locals=False)
 CaseName = Enum("CaseName", {name: name for name in CASES}, type=str)
 
 
-@cli.command(help=__doc__)
+@cli.command(help=f"{__doc__}\n{inspect.cleandoc(Jitter.__doc__)}")
 def main(
     cases: Annotated[
         list[CaseName] | None,
         typer.Argument(help="Cases to run, all by default.", show_default=False),
     ] = None,
     client: ClientKind = ClientKind.FAKE,
+    database: Database = Database.POSTGRES,
     url: Annotated[
         str | None,
         typer.Option(
-            help="SQLAlchemy async database URL, a temporary SQLite file by default."
+            help="SQLAlchemy async URL used instead of the database default.",
+            show_default=False,
         ),
     ] = None,
+    key: Annotated[
+        str | None,
+        typer.Option(
+            help="Key to save the results under, the start time by default.",
+            show_default=False,
+        ),
+    ] = None,
+    compare: Annotated[
+        str | None,
+        typer.Option(
+            help="Key of the results to compare with, by default the latest ones "
+            "with the same setup.",
+            show_default=False,
+        ),
+    ] = None,
+    results: Annotated[
+        Path, typer.Option(help="JSON file that keeps the results of all runs.")
+    ] = RESULTS_PATH,
     **overrides: Any,
 ) -> None:
     overrides = {name: value for name, value in overrides.items() if value is not None}
-    selected_cases = {
-        name.value: replace(CASES[name.value], **overrides)
-        for name in cases or CaseName
+    shown_overrides = {
+        name: value.value if isinstance(value, Enum) else value
+        for name, value in overrides.items()
     }
+    selected_cases = {
+        name.value: replace(CASES[name.value], **overrides) for name in cases or CaseName
+    }
+    store = Results(
+        results,
+        key=key or time.strftime("%y%m%d-%H%M%S"),
+        environment={
+            "client": client.value,
+            "database": database.value,
+            "url": url and str(make_url(url)),
+        },
+    )
+    if compare is not None and not store.has_key(compare):
+        message = f"no results are saved under {compare!r}"
+        raise typer.BadParameter(message, param_hint="--compare")
     logging.basicConfig(level=logging.WARNING)
     with tempfile.TemporaryDirectory() as directory:
-        url = url or f"sqlite+aiosqlite:///{directory}/benchmark.db"
-        print(f"client={client.value} url={make_url(url)} overrides={overrides}")
-        asyncio.run(run_cases(selected_cases, client, url))
+        url = url or database_url(database, directory)
+        details = f"client={client.value} database={database.value}"
+        if client is ClientKind.REAL:
+            details += f" url={make_url(url)}"
+        print(f"{details} overrides={shown_overrides} key={store.key}")
+        asyncio.run(run_cases(selected_cases, client, url, store, compare))
 
 
 # Typer reads options from the signature, so this turns every Case field into one.
