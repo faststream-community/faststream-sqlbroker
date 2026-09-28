@@ -86,7 +86,7 @@ class SqlBrokerBaseClient(ABC):
             queue=queue,
             payload=payload,
             headers=headers,
-            state=SqlBrokerMessageState.PENDING,
+            state=SqlBrokerMessageState.PUBLISHED,
             attempts_count=0,
             deliveries_count=0,
             created_at=now,
@@ -114,7 +114,7 @@ class SqlBrokerBaseClient(ABC):
                 "queue": queue,
                 "payload": payload,
                 "headers": headers,
-                "state": SqlBrokerMessageState.PENDING,
+                "state": SqlBrokerMessageState.PUBLISHED,
                 "attempts_count": 0,
                 "deliveries_count": 0,
                 "created_at": now,
@@ -142,8 +142,8 @@ class SqlBrokerBaseClient(ABC):
             select(*self._message_select_columns)
             .where(
                 or_(
-                    self._message_table.c.state == SqlBrokerMessageState.PENDING,
-                    self._message_table.c.state == SqlBrokerMessageState.RETRYABLE,
+                    self._message_table.c.state == SqlBrokerMessageState.PUBLISHED,
+                    self._message_table.c.state == SqlBrokerMessageState.NACKED,
                 ),
                 self._message_table.c.next_attempt_at <= now,
                 or_(*(self._message_table.c.queue == queue for queue in queues)),
@@ -157,7 +157,7 @@ class SqlBrokerBaseClient(ABC):
             update(self._message_table)
             .where(self._message_table.c.id.in_(select(ready.c.id)))
             .values(
-                state=SqlBrokerMessageState.PROCESSING,
+                state=SqlBrokerMessageState.FETCHED,
                 deliveries_count=self._message_table.c.deliveries_count + 1,
                 acquired_at=now,
             )
@@ -243,7 +243,7 @@ class SqlBrokerBaseClient(ABC):
         select_stuck = (
             select(self._message_table.c.id)
             .where(
-                self._message_table.c.state == SqlBrokerMessageState.PROCESSING,
+                self._message_table.c.state == SqlBrokerMessageState.FETCHED,
                 self._message_table.c.acquired_at < now - timedelta(seconds=timeout),
                 or_(*(self._message_table.c.queue == queue for queue in queues)),
             )
@@ -252,7 +252,7 @@ class SqlBrokerBaseClient(ABC):
             update(self._message_table)
             .where(self._message_table.c.id.in_(select_stuck))
             .values(
-                state=SqlBrokerMessageState.PENDING,
+                state=SqlBrokerMessageState.PUBLISHED,
                 next_attempt_at=now,
                 acquired_at=None,
             )
@@ -303,8 +303,8 @@ class SqlBrokerMySqlClient(SqlBrokerPostgresClient):
                 select(self._message_table.c.id.label("id"))
                 .where(
                     or_(
-                        self._message_table.c.state == SqlBrokerMessageState.PENDING,
-                        self._message_table.c.state == SqlBrokerMessageState.RETRYABLE,
+                        self._message_table.c.state == SqlBrokerMessageState.PUBLISHED,
+                        self._message_table.c.state == SqlBrokerMessageState.NACKED,
                     ),
                     self._message_table.c.next_attempt_at <= now,
                     or_(*(self._message_table.c.queue == queue for queue in queues)),
@@ -323,7 +323,7 @@ class SqlBrokerMySqlClient(SqlBrokerPostgresClient):
                 update(self._message_table)
                 .where(self._message_table.c.id.in_(ready_ids))
                 .values(
-                    state=SqlBrokerMessageState.PROCESSING,
+                    state=SqlBrokerMessageState.FETCHED,
                     deliveries_count=self._message_table.c.deliveries_count + 1,
                     acquired_at=now,
                 )
@@ -347,7 +347,7 @@ class SqlBrokerMySqlClient(SqlBrokerPostgresClient):
         select_stuck = (
             select(self._message_table.c.id)
             .where(
-                self._message_table.c.state == SqlBrokerMessageState.PROCESSING,
+                self._message_table.c.state == SqlBrokerMessageState.FETCHED,
                 self._message_table.c.acquired_at < now - timedelta(seconds=timeout),
                 or_(*(self._message_table.c.queue == queue for queue in queues)),
             )
@@ -357,7 +357,7 @@ class SqlBrokerMySqlClient(SqlBrokerPostgresClient):
             update(self._message_table)
             .where(self._message_table.c.id.in_(select(select_stuck.c.id)))
             .values(
-                state=SqlBrokerMessageState.PENDING,
+                state=SqlBrokerMessageState.PUBLISHED,
                 next_attempt_at=now,
                 acquired_at=None,
             )
@@ -385,8 +385,8 @@ class SqlBrokerSqliteClient(SqlBrokerBaseClient):
             select(self._message_table.c.id)
             .where(
                 or_(
-                    self._message_table.c.state == SqlBrokerMessageState.PENDING,
-                    self._message_table.c.state == SqlBrokerMessageState.RETRYABLE,
+                    self._message_table.c.state == SqlBrokerMessageState.PUBLISHED,
+                    self._message_table.c.state == SqlBrokerMessageState.NACKED,
                 ),
                 self._message_table.c.next_attempt_at <= now,
                 or_(*(self._message_table.c.queue == queue for queue in queues)),
@@ -399,7 +399,7 @@ class SqlBrokerSqliteClient(SqlBrokerBaseClient):
             update(self._message_table)
             .where(self._message_table.c.id.in_(select(ready.c.id)))
             .values(
-                state=SqlBrokerMessageState.PROCESSING,
+                state=SqlBrokerMessageState.FETCHED,
                 deliveries_count=self._message_table.c.deliveries_count + 1,
                 acquired_at=now,
             )

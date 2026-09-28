@@ -241,7 +241,7 @@ class FakeClient:
                 SqlBrokerInnerMessage(
                     id=next(self._ids),
                     queue=queue,
-                    state=SqlBrokerMessageState.PROCESSING,
+                    state=SqlBrokerMessageState.FETCHED,
                     headers=headers,
                     payload=payload,
                     attempts_count=0,

@@ -37,7 +37,7 @@ The [competing consumers](https://www.enterpriseintegrationpatterns.com/patterns
 
 ## Database Tables
 
-The `COMPETING_CONSUMERS` variant (version `1`) uses up to two tables — `message` (active messages) and `message_archive` (completed/failed messages). These settings are grouped under the broker's `schema` parameter via `SqlBrokerSchemaConfig`. Set `message_archive_table_name=None` there to omit using archiving on success and [DLQ](../sqlbroker/design.md#dead-letter-queue){.internal-link}. You can customize the tables to your liking (partition them, add indices, specify more specific data types like `JSONB`, etc.) as long as they generally conform to the selected schema definition. Schema check is done on startup if the broker's `validate_schema_on_start` is `True`.
+The `COMPETING_CONSUMERS` variant (version `1`) uses up to two tables — `message` (active messages) and `message_archive` (acked/rejected messages). These settings are grouped under the broker's `schema` parameter via `SqlBrokerSchemaConfig`. Set `message_archive_table_name=None` there to omit using archiving on success and [DLQ](../sqlbroker/design.md#dead-letter-queue){.internal-link}. You can customize the tables to your liking (partition them, add indices, specify more specific data types like `JSONB`, etc.) as long as they generally conform to the selected schema definition. Schema check is done on startup if the broker's `validate_schema_on_start` is `True`.
 
 ```python linenums="1"
 {!> docs_src/sqlbroker/tables.py !}
@@ -54,7 +54,7 @@ The `COMPETING_CONSUMERS` variant (version `1`) uses up to two tables — `messa
 - **`engine`** — SQLAlchemy `AsyncEngine` to use for requests to the database.
 - **`schema`** (default: `SqlBrokerSchemaConfig()`) — `SqlBrokerSchemaConfig` describing the broker tables and schema selection.
 - **`schema.message_table_name`** (default: `message`) — Name of the table containing active messages.
-- **`schema.message_archive_table_name`** (default: `message_archive`) — Name of the table containing completed/failed messages. Set to `None` to run without an archive table, in which case subscribers must set both `retain_in_archive_on_ack` and `retain_in_archive_on_reject` to `False`.
+- **`schema.message_archive_table_name`** (default: `message_archive`) — Name of the table containing acked/rejected messages. Set to `None` to run without an archive table, in which case subscribers must set both `retain_in_archive_on_ack` and `retain_in_archive_on_reject` to `False`.
 - **`schema.variant`** (default: `COMPETING_CONSUMERS`) — Schema variant to use.
 - **`schema.version`** (default: `V1`) — Variant-specific schema version enum. For `COMPETING_CONSUMERS`, use `SqlBrokerCompetingConsumersSchemaVersion`.
 - **`validate_schema_on_start`** (default: `True`) — Validates that the configured tables exist and conform to the expected schema.
@@ -115,8 +115,8 @@ The broker's and publisher's `.publish_batch()` methods insert all messages in a
 - **`max_not_persisted_factor`** (default: `2.0`) — Multiplier for `fetch_size` to cap the size of the set of acquired messages whose state has not yet been persisted to the database. Since this set always contains the acquired-but-not-yet-processed one, setting it below `max_not_processed_factor` makes the latter have no effect and emits a warning.
 - **`max_flush_interval`** — Maximum interval between flushes of processed message state to the database.
 - **`min_flush_interval`** (default: `0`) — Minimum interval after the first processed message before processed message state is flushed to the database. A nonzero value might degrade performance and emits a warning.
-- **`release_stuck_interval`** (default: `60`) — Interval between checks for stuck [`PROCESSING`](#message-lifecycle){.internal-link} messages in the subscriber's queues.
-- **`release_stuck_timeout`** (default: `60 * 10`) — Interval since `acquired_at` after which a [`PROCESSING`](#message-lifecycle){.internal-link} message in the subscriber's queues is considered stuck and is released back to [`PENDING`](#message-lifecycle){.internal-link}.
+- **`release_stuck_interval`** (default: `60`) — Interval between checks for stuck [`FETCHED`](#message-lifecycle){.internal-link} messages in the subscriber's queues.
+- **`release_stuck_timeout`** (default: `60 * 10`) — Interval since `acquired_at` after which a [`FETCHED`](#message-lifecycle){.internal-link} message in the subscriber's queues is considered stuck and is released back to [`PUBLISHED`](#message-lifecycle){.internal-link}.
 - **`max_deliveries`** (default: `None`) — Maximum number of deliveries allowed for a message for [poison message protection](../sqlbroker/design.md#poison-message-protection){.internal-link}. If set, messages that have reached this limit are [Rejected](#reject){.internal-link} without processing. Note that this might violate at-least-once processing semantics.
 - **`retain_in_archive_on_ack`** (default: `True`) — [Acked](#ack){.internal-link} messages, in addition to being removed from the primary table, are also persisted in the archive table. Requires the broker to define an archive table (`message_archive_table_name`).
 - **`retain_in_archive_on_reject`** (default: `True`) — [Rejected](#reject){.internal-link} messages, in addition to being removed from the primary table, are also persisted in the archive table, where they serve as a [dead-letter queue](../sqlbroker/design.md#dead-letter-queue){.internal-link}. Requires the broker to define an archive table (`message_archive_table_name`).
@@ -141,16 +141,16 @@ Also see [additional handler parameters](https://faststream.ag2.ai/latest/gettin
 
 ### Message lifecycle
 
-A published message starts out in the `message` table with a `PENDING` status. Once a subscriber acquires it, the row is marked as `PROCESSING` and the message is processed.
+A published message starts out in the `message` table with a `PUBLISHED` status. Once a subscriber acquires it, the row is marked as `FETCHED` and the message is processed.
 
 From there, the following acknowledgement outcomes are possible:
 
 #### **Ack**
-The message is marked as `COMPLETED` and is moved from the `message` table to the `message_archive` table.
+The message is marked as `ACKED` and is moved from the `message` table to the `message_archive` table.
 #### **Nack**
-The [`retry_strategy`](#retry-strategies){.internal-link} is called to determine if the message is allowed to be retried and when it will be retried. If allowed to be retried, the message is marked as `RETRYABLE` in the `message` table. If not, the message is [Rejected](#reject){.internal-link}.
+The [`retry_strategy`](#retry-strategies){.internal-link} is called to determine if the message is allowed to be retried and when it will be retried. If allowed to be retried, the message is marked as `NACKED` in the `message` table. If not, the message is [Rejected](#reject){.internal-link}.
 #### **Reject**
-The message is marked as `FAILED` and is moved from the `message` table to the `message_archive` table.
+The message is marked as `REJECTED` and is moved from the `message` table to the `message_archive` table.
 
 These outcomes are applied through [acknowledgement](#acknowledgements){.internal-link} after a processing attempt. The exception is `max_deliveries`: if a subscriber sets it
 and a message exceeds the limit, the message is [Rejected](#reject){.internal-link} *before* any processing attempt.

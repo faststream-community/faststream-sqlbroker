@@ -456,20 +456,20 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
         for message in messages:
             if (
                 self._retain_in_archive_on_ack
-                and message.state == SqlBrokerMessageState.COMPLETED
+                and message.state == SqlBrokerMessageState.ACKED
             ) or (
                 self._retain_in_archive_on_reject
-                and message.state == SqlBrokerMessageState.FAILED
+                and message.state == SqlBrokerMessageState.REJECTED
             ):
                 to_save_in_archive.append(message)
             if message.state in {
-                SqlBrokerMessageState.COMPLETED,
-                SqlBrokerMessageState.FAILED,
+                SqlBrokerMessageState.ACKED,
+                SqlBrokerMessageState.REJECTED,
             }:
                 to_delete_from_primary.append(message)
             if message.state in {
-                SqlBrokerMessageState.PENDING,
-                SqlBrokerMessageState.RETRYABLE,
+                SqlBrokerMessageState.PUBLISHED,
+                SqlBrokerMessageState.NACKED,
             }:
                 to_update_in_primary.append(message)
 

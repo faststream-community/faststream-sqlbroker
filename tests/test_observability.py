@@ -60,7 +60,7 @@ async def test_snapshot_and_sampler_populate_persisted_state(
                 {
                     "queue": "orders",
                     "payload": b"1",
-                    "state": SqlBrokerMessageState.PENDING,
+                    "state": SqlBrokerMessageState.PUBLISHED,
                     "created_at": created_at,
                     "next_attempt_at": next_attempt_at,
                     "attempts_count": 0,
@@ -69,7 +69,7 @@ async def test_snapshot_and_sampler_populate_persisted_state(
                 {
                     "queue": "orders",
                     "payload": b"2",
-                    "state": SqlBrokerMessageState.PROCESSING,
+                    "state": SqlBrokerMessageState.FETCHED,
                     "created_at": created_at,
                     "next_attempt_at": next_attempt_at,
                     "attempts_count": 0,
@@ -82,7 +82,7 @@ async def test_snapshot_and_sampler_populate_persisted_state(
             {
                 "queue": "orders",
                 "payload": b"3",
-                "state": SqlBrokerMessageState.COMPLETED,
+                "state": SqlBrokerMessageState.ACKED,
                 "created_at": created_at,
                 "attempts_count": 1,
                 "deliveries_count": 1,
@@ -99,12 +99,12 @@ async def test_snapshot_and_sampler_populate_persisted_state(
     await sampler.collect()
 
     assert (
-        _sample(registry, "sqlbroker_messages", {"queue": "orders", "state": "pending"})
+        _sample(registry, "sqlbroker_messages", {"queue": "orders", "state": "published"})
         == 1
     )
     assert (
         _sample(
-            registry, "sqlbroker_messages", {"queue": "orders", "state": "processing"}
+            registry, "sqlbroker_messages", {"queue": "orders", "state": "fetched"}
         )
         == 1
     )
@@ -112,14 +112,14 @@ async def test_snapshot_and_sampler_populate_persisted_state(
         _sample(
             registry,
             "sqlbroker_archived_messages",
-            {"queue": "orders", "state": "completed"},
+            {"queue": "orders", "state": "acked"},
         )
         == 1
     )
     age = _sample(
         registry,
         "sqlbroker_most_overdue_message_age_seconds",
-        {"queue": "orders", "state": "pending"},
+        {"queue": "orders", "state": "published"},
     )
     assert 9 <= age < 20
     assert _sample(
@@ -161,7 +161,7 @@ async def test_running_consuming_broker_updates_state_metrics(
         await _wait_for_sample(
             registry,
             "sqlbroker_messages",
-            {"queue": "orders", "state": "processing"},
+            {"queue": "orders", "state": "fetched"},
             1,
         )
 
@@ -169,7 +169,7 @@ async def test_running_consuming_broker_updates_state_metrics(
         await _wait_for_sample(
             registry,
             "sqlbroker_archived_messages",
-            {"queue": "orders", "state": "completed"},
+            {"queue": "orders", "state": "acked"},
             1,
         )
     finally:
@@ -187,7 +187,7 @@ def test_metrics_remove_stale_state_series() -> None:
             messages=(
                 MessageStateSummary(
                     queue="orders",
-                    state=SqlBrokerMessageState.PENDING,
+                    state=SqlBrokerMessageState.PUBLISHED,
                     message_count=1,
                     oldest_next_attempt_at=now,
                 ),
@@ -195,7 +195,7 @@ def test_metrics_remove_stale_state_series() -> None:
             archived_messages=(
                 ArchivedMessageStateSummary(
                     queue="orders",
-                    state=SqlBrokerMessageState.COMPLETED,
+                    state=SqlBrokerMessageState.ACKED,
                     message_count=1,
                 ),
             ),
@@ -205,13 +205,13 @@ def test_metrics_remove_stale_state_series() -> None:
 
     assert (
         registry.get_sample_value(
-            "sqlbroker_messages", {"queue": "orders", "state": "pending"}
+            "sqlbroker_messages", {"queue": "orders", "state": "published"}
         )
         is None
     )
     assert (
         registry.get_sample_value(
-            "sqlbroker_archived_messages", {"queue": "orders", "state": "completed"}
+            "sqlbroker_archived_messages", {"queue": "orders", "state": "acked"}
         )
         is None
     )

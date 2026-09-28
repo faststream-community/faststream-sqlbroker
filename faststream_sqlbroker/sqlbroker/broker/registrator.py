@@ -143,12 +143,12 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
             message state is flushed to the database. A nonzero value might
             degrade performance and emits a warning.
         release_stuck_interval:
-            Interval between checks for stuck `PROCESSING` messages in the
+            Interval between checks for stuck `FETCHED` messages in the
             subscriber's queues.
         release_stuck_timeout:
-            Interval since `acquired_at` after which a `PROCESSING` message in
+            Interval since `acquired_at` after which a `FETCHED` message in
             the subscriber's queues is considered stuck and is released back to
-            `PENDING`.
+            `PUBLISHED`.
         max_deliveries:
             Maximum number of deliveries allowed for a message for poison
             message protection. If set, messages that have reached this limit

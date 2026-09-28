@@ -65,7 +65,7 @@ def _set_messages(
         message = SqlBrokerInnerMessage(
             id=message_id,
             queue="flush",
-            state=SqlBrokerMessageState.PROCESSING,
+            state=SqlBrokerMessageState.FETCHED,
             headers={},
             payload=b"{}",
             attempts_count=0,

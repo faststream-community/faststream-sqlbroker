@@ -96,7 +96,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             result = result.mappings().one()
             assert result["queue"] == "default1"
             assert json.loads(result["payload"]) == {"message": "hello1"}
-            assert result["state"] == SqlBrokerMessageState.COMPLETED.name
+            assert result["state"] == SqlBrokerMessageState.ACKED.name
             assert result["attempts_count"] == 1
             assert result["deliveries_count"] == 1
             assert as_datetime(result["created_at"]) < datetime.now(
@@ -172,7 +172,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         event: asyncio.Event,
         broker: SqlBroker,
     ) -> None:
-        """On exception message was marked as retryable with next attempts scheduled."""
+        """On exception message was marked as nacked with next attempts scheduled."""
 
         @broker.subscriber(
             queues=["default1"],
@@ -203,7 +203,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         result = result.mappings().one()
         assert result["queue"] == "default1"
         assert json.loads(result["payload"]) == {"message": "hello1"}
-        assert result["state"] == SqlBrokerMessageState.RETRYABLE.name
+        assert result["state"] == SqlBrokerMessageState.NACKED.name
         assert result["attempts_count"] == 1
         assert result["deliveries_count"] == 1
         assert as_datetime(result["created_at"]) < datetime.now(tz=timezone.utc).replace(
@@ -236,7 +236,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         broker: SqlBroker,
         retain_in_archive_on_reject: bool,
     ) -> None:
-        """On exception message was marked as failed and was archived."""
+        """On exception message was marked as rejected and was archived."""
 
         @broker.subscriber(
             queues=["default1"],
@@ -267,7 +267,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             result = result.mappings().one()
             assert result["queue"] == "default1"
             assert json.loads(result["payload"]) == {"message": "hello1"}
-            assert result["state"] == SqlBrokerMessageState.FAILED.name
+            assert result["state"] == SqlBrokerMessageState.REJECTED.name
             assert result["attempts_count"] == 1
             assert result["deliveries_count"] == 1
             assert as_datetime(result["created_at"]) < datetime.now(
@@ -322,7 +322,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         result = result.mappings().one()
         assert result["queue"] == "default1"
         assert json.loads(result["payload"]) == {"message": "hello1"}
-        assert result["state"] == SqlBrokerMessageState.PROCESSING.name
+        assert result["state"] == SqlBrokerMessageState.FETCHED.name
         assert result["attempts_count"] == 0
         assert result["deliveries_count"] == 1
         assert as_datetime(result["created_at"]) < datetime.now(tz=timezone.utc).replace(
@@ -391,7 +391,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
                     result = result.mappings().one()
                     assert result["queue"] == "default1"
                     assert json.loads(result["payload"]) == {"message": "hello1"}
-                    assert result["state"] == SqlBrokerMessageState.FAILED.name
+                    assert result["state"] == SqlBrokerMessageState.REJECTED.name
                     assert result["attempts_count"] == 0
                     assert result["deliveries_count"] == 2
                     assert as_datetime(result["created_at"]) < datetime.now(
@@ -467,7 +467,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             result = result.mappings().one()
             assert result["queue"] == "default1"
             assert json.loads(result["payload"]) == {"message": "hello1"}
-            assert result["state"] == SqlBrokerMessageState.FAILED.name
+            assert result["state"] == SqlBrokerMessageState.REJECTED.name
             assert result["attempts_count"] == 3
             assert result["deliveries_count"] == 3
             assert as_datetime(result["created_at"]) < datetime.now(
@@ -506,7 +506,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         event: asyncio.Event,
         broker: SqlBroker,
     ) -> None:
-        """On exception message was marked as failed and was archived."""
+        """On exception message was marked as rejected and was archived."""
 
         @broker.subscriber(
             queues=["default1"],
@@ -535,7 +535,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         result = result.mappings().one()
         assert result["queue"] == "default1"
         assert json.loads(result["payload"]) == {"message": "hello1"}
-        assert result["state"] == SqlBrokerMessageState.FAILED.name
+        assert result["state"] == SqlBrokerMessageState.REJECTED.name
         assert result["attempts_count"] == 1
         assert result["deliveries_count"] == 1
         assert as_datetime(result["created_at"]) < datetime.now(tz=timezone.utc).replace(
@@ -702,7 +702,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             result_1 = sorted(result_1, key=lambda x: json.loads(x["payload"])["message"])
             assert result_1[0]["queue"] == "default1"
             assert json.loads(result_1[0]["payload"]) == {"message": "hello1"}
-            assert result_1[0]["state"] == SqlBrokerMessageState.COMPLETED.name
+            assert result_1[0]["state"] == SqlBrokerMessageState.ACKED.name
             assert result_1[0]["attempts_count"] == 1
             assert result_1[0]["deliveries_count"] == 1
             assert as_datetime(result_1[0]["created_at"]) < datetime.now(
@@ -731,7 +731,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         result_2 = sorted(result_2, key=lambda x: json.loads(x["payload"])["message"])
         assert result_2[0]["queue"] == "default1"
         assert json.loads(result_2[0]["payload"]) == {"message": "hello3"}
-        assert result_2[0]["state"] == SqlBrokerMessageState.PENDING.name
+        assert result_2[0]["state"] == SqlBrokerMessageState.PUBLISHED.name
         assert result_2[0]["attempts_count"] == 0
         assert result_2[0]["deliveries_count"] == 0
         assert as_datetime(result_2[0]["created_at"]) < datetime.now(
@@ -785,8 +785,8 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         result = sorted(result, key=lambda x: json.loads(x["payload"])["message"])
         assert result[0]["queue"] == "default1"
         assert json.loads(result[0]["payload"]) == {"message": "hello1"}
-        assert result[0]["state"] == SqlBrokerMessageState.COMPLETED.name
-        assert result[1]["state"] == SqlBrokerMessageState.COMPLETED.name
+        assert result[0]["state"] == SqlBrokerMessageState.ACKED.name
+        assert result[1]["state"] == SqlBrokerMessageState.ACKED.name
         assert result[0]["attempts_count"] == 1
         assert result[0]["deliveries_count"] == 1
         assert as_datetime(result[0]["created_at"]) < datetime.now(
@@ -852,13 +852,13 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         result = result.mappings().all()
         assert len(result) == 2
         result = sorted(result, key=lambda x: json.loads(x["payload"])["message"])
-        assert result[0]["state"] == SqlBrokerMessageState.RETRYABLE.name
-        assert result[1]["state"] == SqlBrokerMessageState.RETRYABLE.name
+        assert result[0]["state"] == SqlBrokerMessageState.NACKED.name
+        assert result[1]["state"] == SqlBrokerMessageState.NACKED.name
 
         result = result[0]
         assert result["queue"] == "default1"
         assert json.loads(result["payload"]) == {"message": "hello1"}
-        assert result["state"] == SqlBrokerMessageState.RETRYABLE.name
+        assert result["state"] == SqlBrokerMessageState.NACKED.name
         assert result["attempts_count"] == 1
         assert result["deliveries_count"] == 1
         assert as_datetime(result["created_at"]) < datetime.now(tz=timezone.utc).replace(
@@ -923,8 +923,8 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         result = sorted(result, key=lambda x: json.loads(x["payload"])["message"])
         assert result[0]["queue"] == "default1"
         assert json.loads(result[0]["payload"]) == {"message": "hello1"}
-        assert result[0]["state"] == SqlBrokerMessageState.FAILED.name
-        assert result[1]["state"] == SqlBrokerMessageState.FAILED.name
+        assert result[0]["state"] == SqlBrokerMessageState.REJECTED.name
+        assert result[1]["state"] == SqlBrokerMessageState.REJECTED.name
         assert result[0]["attempts_count"] == 1
         assert result[0]["deliveries_count"] == 1
         assert as_datetime(result[0]["created_at"]) < datetime.now(
@@ -1174,7 +1174,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
 
         async with engine.begin() as conn:
             result = await conn.execute(
-                text("SELECT * FROM message_archive WHERE state = 'COMPLETED';")
+                text("SELECT * FROM message_archive WHERE state = 'ACKED';")
             )
         result = result.mappings().all()
         assert len(result) == 4
@@ -1184,7 +1184,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
 
         async with engine.begin() as conn:
             result = await conn.execute(
-                text("SELECT * FROM message_archive WHERE state = 'COMPLETED';")
+                text("SELECT * FROM message_archive WHERE state = 'ACKED';")
             )
         result = result.mappings().all()
         assert len(result) == 8
@@ -1416,7 +1416,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         rows = sorted(rows, key=lambda x: json.loads(x["payload"])["message"])
         assert rows[0]["queue"] == "default1"
         assert json.loads(rows[0]["payload"]) == {"message": "hello1"}
-        assert rows[0]["state"] == SqlBrokerMessageState.PROCESSING.name
+        assert rows[0]["state"] == SqlBrokerMessageState.FETCHED.name
         assert rows[0]["attempts_count"] == 0
         assert rows[0]["deliveries_count"] == 1
         assert as_datetime(rows[0]["created_at"]) < datetime.now(tz=timezone.utc).replace(
@@ -1430,7 +1430,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         assert as_datetime(rows[0]["acquired_at"]) > as_datetime(rows[0]["created_at"])
         assert rows[1]["queue"] == "default1"
         assert json.loads(rows[1]["payload"]) == {"message": "hello2"}
-        assert rows[1]["state"] == SqlBrokerMessageState.PROCESSING.name
+        assert rows[1]["state"] == SqlBrokerMessageState.FETCHED.name
         assert rows[1]["attempts_count"] == 0
         assert rows[1]["deliveries_count"] == 1
         assert as_datetime(rows[1]["created_at"]) < datetime.now(tz=timezone.utc).replace(
@@ -1455,7 +1455,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
                         queue="other",
                         headers={},
                         payload=b'{"message":"other"}',
-                        state=SqlBrokerMessageState.PROCESSING,
+                        state=SqlBrokerMessageState.FETCHED,
                         attempts_count=0,
                         deliveries_count=1,
                         created_at=stuck_at,
@@ -1501,7 +1501,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
                     .mappings()
                     .one()
                 )
-            assert other["state"] == SqlBrokerMessageState.PROCESSING.name
+            assert other["state"] == SqlBrokerMessageState.FETCHED.name
             assert other["acquired_at"] is not None
 
     @pytest.mark.asyncio()
@@ -1514,7 +1514,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         batch: bool,
     ) -> None:
         """When graceful_timeout cancels an in-flight consume, the message is
-        flushed back to PENDING.
+        flushed back to PUBLISHED.
         """
         async with self.get_broker(engine=engine, graceful_timeout=0.1) as broker:
             attempted: list[Any] = []
@@ -1560,7 +1560,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             result = result.mappings().one()
             assert result["queue"] == "default1"
             assert json.loads(result["payload"]) == {"message": "hello1"}
-            assert result["state"] == SqlBrokerMessageState.PENDING.name
+            assert result["state"] == SqlBrokerMessageState.PUBLISHED.name
             assert result["attempts_count"] == 0
             assert result["deliveries_count"] == 1
             assert as_datetime(result["created_at"]) < datetime.now(
@@ -1711,7 +1711,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             result = sorted(result, key=lambda x: json.loads(x["payload"])["message"])[0]  # noqa: FURB192
             assert result["queue"] == "default1"
             assert json.loads(result["payload"]) == {"message": "hello1"}
-            assert result["state"] == SqlBrokerMessageState.COMPLETED.name
+            assert result["state"] == SqlBrokerMessageState.ACKED.name
             assert result["attempts_count"] == 1
             assert result["deliveries_count"] == 1
             assert as_datetime(result["created_at"]) < datetime.now(
@@ -1891,7 +1891,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         assert rows[0]["queue"] == "default1"
         assert json.loads(rows[0]["payload"]) == {"message": "hello1"}
         for row in rows:
-            assert row["state"] == SqlBrokerMessageState.PENDING.name
+            assert row["state"] == SqlBrokerMessageState.PUBLISHED.name
             assert row["attempts_count"] == 0
             assert row["deliveries_count"] == 0
             assert as_datetime(row["created_at"]) < datetime.now(tz=timezone.utc).replace(
@@ -1958,8 +1958,8 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         rows = sorted(rows, key=lambda x: json.loads(x["payload"])["message"])
         assert rows[0]["queue"] == "default1"
         assert json.loads(rows[0]["payload"]) == {"message": "hello1"}
-        assert rows[0]["state"] == SqlBrokerMessageState.COMPLETED.name
-        assert rows[1]["state"] == SqlBrokerMessageState.COMPLETED.name
+        assert rows[0]["state"] == SqlBrokerMessageState.ACKED.name
+        assert rows[1]["state"] == SqlBrokerMessageState.ACKED.name
         assert rows[0]["attempts_count"] == 1
         assert rows[0]["deliveries_count"] == 1
         assert as_datetime(rows[0]["created_at"]) < datetime.now(tz=timezone.utc).replace(
@@ -2031,7 +2031,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         assert rows[0]["queue"] == "default1"
         assert json.loads(rows[0]["payload"]) == {"message": "hello1"}
         for row in rows:
-            assert row["state"] == SqlBrokerMessageState.RETRYABLE.name
+            assert row["state"] == SqlBrokerMessageState.NACKED.name
             assert row["attempts_count"] == 1
             assert row["deliveries_count"] == 1
             assert as_datetime(row["created_at"]) < datetime.now(tz=timezone.utc).replace(
@@ -2100,49 +2100,49 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         rows = result.mappings().all()
         assert len(rows) == 2
         rows_by_state = {row["state"]: row for row in rows}
-        completed = rows_by_state[SqlBrokerMessageState.COMPLETED.name]
-        failed = rows_by_state[SqlBrokerMessageState.FAILED.name]
-        assert completed["queue"] == "default1"
-        assert json.loads(completed["payload"]) == {"message": "hello1"}
-        assert completed["attempts_count"] == 1
-        assert completed["deliveries_count"] == 1
-        assert as_datetime(completed["created_at"]) < datetime.now(
+        acked = rows_by_state[SqlBrokerMessageState.ACKED.name]
+        rejected = rows_by_state[SqlBrokerMessageState.REJECTED.name]
+        assert acked["queue"] == "default1"
+        assert json.loads(acked["payload"]) == {"message": "hello1"}
+        assert acked["attempts_count"] == 1
+        assert acked["deliveries_count"] == 1
+        assert as_datetime(acked["created_at"]) < datetime.now(
             tz=timezone.utc
         ).replace(tzinfo=None)
-        assert as_datetime(completed["first_attempt_at"]) < datetime.now(
+        assert as_datetime(acked["first_attempt_at"]) < datetime.now(
             tz=timezone.utc
         ).replace(tzinfo=None)
-        assert as_datetime(completed["first_attempt_at"]) > as_datetime(
-            completed["created_at"]
+        assert as_datetime(acked["first_attempt_at"]) > as_datetime(
+            acked["created_at"]
         )
-        assert as_datetime(completed["last_attempt_at"]) == as_datetime(
-            completed["first_attempt_at"]
+        assert as_datetime(acked["last_attempt_at"]) == as_datetime(
+            acked["first_attempt_at"]
         )
-        assert as_datetime(completed["archived_at"]) < datetime.now(
+        assert as_datetime(acked["archived_at"]) < datetime.now(
             tz=timezone.utc
         ).replace(tzinfo=None)
-        assert as_datetime(completed["archived_at"]) >= as_datetime(
-            completed["first_attempt_at"]
+        assert as_datetime(acked["archived_at"]) >= as_datetime(
+            acked["first_attempt_at"]
         )
-        assert failed["queue"] == "default1"
-        assert json.loads(failed["payload"]) == {"message": "hello2"}
-        assert failed["attempts_count"] == 1
-        assert failed["deliveries_count"] == 1
-        assert as_datetime(failed["created_at"]) < datetime.now(tz=timezone.utc).replace(
+        assert rejected["queue"] == "default1"
+        assert json.loads(rejected["payload"]) == {"message": "hello2"}
+        assert rejected["attempts_count"] == 1
+        assert rejected["deliveries_count"] == 1
+        assert as_datetime(rejected["created_at"]) < datetime.now(tz=timezone.utc).replace(
             tzinfo=None
         )
-        assert as_datetime(failed["first_attempt_at"]) < datetime.now(
+        assert as_datetime(rejected["first_attempt_at"]) < datetime.now(
             tz=timezone.utc
         ).replace(tzinfo=None)
-        assert as_datetime(failed["first_attempt_at"]) > as_datetime(failed["created_at"])
-        assert as_datetime(failed["last_attempt_at"]) == as_datetime(
-            failed["first_attempt_at"]
+        assert as_datetime(rejected["first_attempt_at"]) > as_datetime(rejected["created_at"])
+        assert as_datetime(rejected["last_attempt_at"]) == as_datetime(
+            rejected["first_attempt_at"]
         )
-        assert as_datetime(failed["archived_at"]) < datetime.now(tz=timezone.utc).replace(
+        assert as_datetime(rejected["archived_at"]) < datetime.now(tz=timezone.utc).replace(
             tzinfo=None
         )
-        assert as_datetime(failed["archived_at"]) >= as_datetime(
-            failed["first_attempt_at"]
+        assert as_datetime(rejected["archived_at"]) >= as_datetime(
+            rejected["first_attempt_at"]
         )
 
         async with engine.begin() as conn:
@@ -2152,7 +2152,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         row = rows[0]
         assert row["queue"] == "default1"
         assert json.loads(row["payload"]) == {"message": "hello3"}
-        assert row["state"] == SqlBrokerMessageState.RETRYABLE.name
+        assert row["state"] == SqlBrokerMessageState.NACKED.name
         assert row["attempts_count"] == 1
         assert row["deliveries_count"] == 1
         assert as_datetime(row["created_at"]) < datetime.now(tz=timezone.utc).replace(
@@ -2215,7 +2215,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         rows = sorted(rows, key=lambda x: json.loads(x["payload"])["message"])
         assert rows[0]["queue"] == "default1"
         assert json.loads(rows[0]["payload"]) == {"message": "hello1"}
-        assert {row["state"] for row in rows} == {SqlBrokerMessageState.COMPLETED.name}
+        assert {row["state"] for row in rows} == {SqlBrokerMessageState.ACKED.name}
         assert rows[0]["attempts_count"] == 1
         assert rows[0]["deliveries_count"] == 1
         assert as_datetime(rows[0]["created_at"]) < datetime.now(tz=timezone.utc).replace(
@@ -2292,7 +2292,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         rows = sorted(rows, key=lambda x: json.loads(x["payload"])["message"])
         assert rows[0]["queue"] == "default1"
         assert json.loads(rows[0]["payload"]) == {"message": "hello1"}
-        assert {row["state"] for row in rows} == {SqlBrokerMessageState.COMPLETED.name}
+        assert {row["state"] for row in rows} == {SqlBrokerMessageState.ACKED.name}
         assert rows[0]["attempts_count"] == 1
         assert rows[0]["deliveries_count"] == 1
         assert as_datetime(rows[0]["created_at"]) < datetime.now(tz=timezone.utc).replace(
@@ -2375,7 +2375,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             result = sorted(result, key=lambda x: json.loads(x["payload"])["message"])[0]  # noqa: FURB192
             assert result["queue"] == "default1"
             assert json.loads(result["payload"]) == {"message": "hello1"}
-            assert result["state"] == SqlBrokerMessageState.FAILED.name
+            assert result["state"] == SqlBrokerMessageState.REJECTED.name
             assert result["attempts_count"] == 3
             assert result["deliveries_count"] == 3
             assert as_datetime(result["created_at"]) < datetime.now(
@@ -2661,7 +2661,7 @@ async def _sigkill_broker_after_processing(
     try:
         await _wait_for_message_state_count(
             engine,
-            state=SqlBrokerMessageState.PROCESSING,
+            state=SqlBrokerMessageState.FETCHED,
             count=count,
         )
         assert process.pid is not None

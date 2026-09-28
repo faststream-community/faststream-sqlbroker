@@ -122,11 +122,11 @@ async def test_shutdown_recovers_dequeued_message(
         if graceful_timeout and not batch:
             assert received == [{"record": 1}]
             assert primary_rows == []
-            assert archive_states == ["COMPLETED"]
+            assert archive_states == ["ACKED"]
         else:
             assert received == []
             assert primary_rows == [
-                {"state": "PENDING", "attempts_count": 0, "deliveries_count": 0}
+                {"state": "PUBLISHED", "attempts_count": 0, "deliveries_count": 0}
             ] * shutdown_after
             assert archive_states == []
 

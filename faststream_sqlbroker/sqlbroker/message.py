@@ -13,19 +13,19 @@ if TYPE_CHECKING:
 
 
 class SqlBrokerMessageState(str, enum.Enum):
-    """The message starts out as PENDING. When it is acquired by a worker, it is marked as
-    PROCESSING. After being acquired, depending on processing result, AckPolicy, retry
+    """The message starts out as PUBLISHED. When it is acquired by a worker, it is marked as
+    FETCHED. After being acquired, depending on processing result, AckPolicy, retry
     strategy, and presence of manual acknowledgement, the message can be marked as
-    COMPLETED, FAILED, or RETRYABLE prior to or after a processing attempt. A message
-    that is COMPLETED or FAILED is archived and will not be processed again. A RETRYABLE
+    ACKED, REJECTED, or NACKED prior to or after a processing attempt. A message
+    that is ACKED or REJECTED is archived and will not be processed again. A NACKED
     message might be retried.
     """
 
-    PENDING = "pending"
-    PROCESSING = "processing"
-    COMPLETED = "completed"
-    FAILED = "failed"
-    RETRYABLE = "retryable"
+    PUBLISHED = "published"
+    FETCHED = "fetched"
+    ACKED = "acked"
+    REJECTED = "rejected"
+    NACKED = "nacked"
 
 
 class SqlBrokerInnerMessage:
@@ -88,7 +88,7 @@ class SqlBrokerInnerMessage:
         update_method()
 
     def _ack(self) -> None:
-        self.state = SqlBrokerMessageState.COMPLETED
+        self.state = SqlBrokerMessageState.ACKED
         self._state_set = True
         self.acquired_at = None
 
@@ -102,25 +102,25 @@ class SqlBrokerInnerMessage:
         ):
             self._reject()
         else:
-            self.state = SqlBrokerMessageState.RETRYABLE
+            self.state = SqlBrokerMessageState.NACKED
             self._state_set = True
             self.next_attempt_at = next_attempt_at
             self.acquired_at = None
 
     def _reject(self) -> None:
-        self.state = SqlBrokerMessageState.FAILED
+        self.state = SqlBrokerMessageState.REJECTED
         self._state_set = True
         self.acquired_at = None
 
     def _requeue_from_fetched(self) -> None:
-        self.state = SqlBrokerMessageState.PENDING
+        self.state = SqlBrokerMessageState.PUBLISHED
         self._state_set = True
         self.deliveries_count -= 1
         self.acquired_at = None
 
     def _requeue_from_attempted(self) -> None:
         if not self._state_set:
-            self.state = SqlBrokerMessageState.PENDING
+            self.state = SqlBrokerMessageState.PUBLISHED
         self._state_set = True
         self.acquired_at = None
 
