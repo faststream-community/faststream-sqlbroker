@@ -242,7 +242,7 @@ No retries — the message is marked as [Rejected](#reject){.internal-link} on t
 
 ### Batch consumption
 
-Set `batch=True` to call the handler once per group of messages rather than once per message. This amortizes per-message overhead — a single handler invocation can, for example, write many rows to the database in one transaction.
+Set `batch=True` to call the handler once per group of messages rather than once per message to amortize per-message overhead (e.g. issue one database query for the whole batch instead of one per message).
 
 ```python linenums="1"
 {!> docs_src/sqlbroker/batch.py !}
@@ -328,4 +328,4 @@ pip install "faststream-sqlbroker[prometheus]"
 {!> docs_src/sqlbroker/observability_in_broker.py !}
 ```
 
-Mount `metrics_app` at `/metrics` in your ASGI application. These database-wide gauges must not be summed across instances. This applies even to nominally single-node deployments because rolling restarts can briefly run the old and new broker nodes at the same time.
+Mount `metrics_app` at `/metrics` in your ASGI application. Aggregate these database-wide gauges across instances with `max`, not `sum`, otherwise the values are multiplied by the number of nodes. This applies even to nominally single-node deployments because rolling restarts can briefly run the old and new broker nodes at the same time.

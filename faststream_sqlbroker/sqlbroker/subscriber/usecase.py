@@ -47,7 +47,90 @@ _RELEASE_STUCK_CLIENT_ERROR_MESSAGE = "SqlBrokerClient release stuck error"
 _STOP_FLUSH_CLIENT_ERROR_MESSAGE = "SqlBrokerClient flush error on stop"
 
 
-class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
+class StopAwareWaitMixin:
+    _stop_event: asyncio.Event
+    _stop_task: asyncio.Task[Any]
+
+    async def _await_unless_stopped(
+        self,
+        awaitable: asyncio.Task[_CoroutineReturnType]
+        | Coroutine[Any, Any, _CoroutineReturnType],
+        timeout: float | None = None,
+        *,
+        on_cancelled_result: Callable[[_CoroutineReturnType], None] | None = None,
+    ) -> tuple[_CoroutineReturnType | None, bool]:
+        match awaitable:
+            case asyncio.Task():
+                operation_task: asyncio.Task[_CoroutineReturnType] = awaitable
+            case Coroutine():
+                operation_task = asyncio.create_task(awaitable)
+
+        try:
+            done, _ = await asyncio.wait(
+                [operation_task, self._stop_task],
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+
+            if operation_task in done:
+                return operation_task.result(), self._stop_event.is_set()
+
+            operation_task.cancel()
+            await asyncio.gather(operation_task, return_exceptions=True)
+            if operation_task.cancelled():
+                return None, self._stop_event.is_set()
+            return operation_task.result(), self._stop_event.is_set()
+
+        except asyncio.CancelledError:
+            operation_task.cancel()
+            await asyncio.gather(operation_task, return_exceptions=True)
+            if (
+                on_cancelled_result is not None
+                and not operation_task.cancelled()
+                and operation_task.exception() is None
+            ):
+                on_cancelled_result(operation_task.result())
+            raise
+
+    async def _sleep_unless_stopped(self, timeout: float) -> None:
+        with suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(self._stop_event.wait(), timeout=timeout)
+
+    async def _wait_for_first_event_or_timeout(
+        self,
+        *events: asyncio.Event,
+        timeout: float | None = None,
+    ) -> asyncio.Event | None:
+        for event in events:
+            if event.is_set():
+                return event
+
+        task_to_event: dict[asyncio.Task[bool], asyncio.Event] = {
+            asyncio.create_task(event.wait()): event for event in events
+        }
+
+        try:
+            done, _ = await asyncio.wait(
+                task_to_event.keys(),
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+
+            if not done:
+                return None
+
+            finished_task = next(iter(done))
+            return task_to_event[finished_task]
+        finally:
+            for task in task_to_event:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*task_to_event.keys(), return_exceptions=True)
+
+
+class SqlBrokerSubscriber(
+    StopAwareWaitMixin, TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]
+):
     def __init__(
         self,
         config: "SqlBrokerSubscriberConfig",
@@ -111,7 +194,7 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
         self._wake_flush_loop_event = asyncio.Event()
         self._tasks: list[asyncio.Task[Any]] = []
         self._referenced_tasks: list[asyncio.Task[Any]] = []
-        
+
         self._reset_runtime_state()
 
     def _reset_runtime_state(self) -> None:
@@ -123,7 +206,7 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
             consumption_concurrency=self._worker_count,
             averaging_window=self._latency_averaging_window,
         )
-        self._fetch_schedule = self.FetchSchedule(
+        self._fetch_scheduler = self.FetchScheduler(
             min_interval=self._min_fetch_interval,
             max_interval=self._max_fetch_interval,
             backoff_seed=self._fetch_backoff_seed,
@@ -279,7 +362,7 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
                     )
                     continue
 
-                timeout = self._fetch_schedule.next_fetch_at - time.monotonic()
+                timeout = self._fetch_scheduler.next_fetch_at - time.monotonic()
                 if timeout > 0:
                     await self._wait_for_first_event_or_timeout(
                         self._stop_event,
@@ -293,10 +376,10 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
                     )
                 except Exception as exc:
                     self._log(logging.ERROR, _FETCH_CLIENT_ERROR_MESSAGE, exc_info=exc)
-                    await self._sleep_until_stop_event(_CLIENT_ERROR_RETRY_DELAY)
+                    await self._sleep_unless_stopped(_CLIENT_ERROR_RETRY_DELAY)
                     continue
 
-                self._fetch_schedule.update(
+                self._fetch_scheduler.log_fetch(
                     received_count=len(batch),
                     requested_count=fetch_limit,
                     completed_at=time.monotonic(),
@@ -310,7 +393,7 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
 
     async def _worker_loop(self) -> None:
         while True:
-            message, _ = await self._wait_until_stop_event(
+            message, _ = await self._await_unless_stopped(
                 self._pending_queue.get(),
                 on_cancelled_result=self._requeue_fetched_message,
             )
@@ -395,7 +478,7 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
                     await self._timers.time_flush(self._flush_results())
                 except Exception as exc:
                     self._log(logging.ERROR, _FLUSH_CLIENT_ERROR_MESSAGE, exc_info=exc)
-                    await self._sleep_until_stop_event(_CLIENT_ERROR_RETRY_DELAY)
+                    await self._sleep_unless_stopped(_CLIENT_ERROR_RETRY_DELAY)
                 continue
 
             await self._wait_for_first_event_or_timeout(
@@ -417,10 +500,10 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
                 self._log(
                     logging.ERROR, _RELEASE_STUCK_CLIENT_ERROR_MESSAGE, exc_info=exc
                 )
-                await self._sleep_until_stop_event(_CLIENT_ERROR_RETRY_DELAY)
+                await self._sleep_unless_stopped(_CLIENT_ERROR_RETRY_DELAY)
                 continue
 
-            await self._sleep_until_stop_event(self._release_stuck_interval)
+            await self._sleep_unless_stopped(self._release_stuck_interval)
 
     def _buffer_for_flush(
         self, result: SqlBrokerInnerMessage | Iterable[SqlBrokerInnerMessage]
@@ -502,82 +585,6 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
         self._not_processed_count -= 1
         self._buffer_for_flush(message)
         self._pending_queue.task_done()
-
-    async def _wait_until_stop_event(
-        self,
-        awaitable: asyncio.Task[_CoroutineReturnType]
-        | Coroutine[Any, Any, _CoroutineReturnType],
-        timeout: float | None = None,
-        *,
-        on_cancelled_result: Callable[[_CoroutineReturnType], None] | None = None,
-    ) -> tuple[_CoroutineReturnType | None, bool]:
-        match awaitable:
-            case asyncio.Task():
-                operation_task: asyncio.Task[_CoroutineReturnType] = awaitable
-            case Coroutine():
-                operation_task = asyncio.create_task(awaitable)
-
-        try:
-            done, _ = await asyncio.wait(
-                [operation_task, self._stop_task],
-                timeout=timeout,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-
-            if operation_task in done:
-                return operation_task.result(), self._stop_event.is_set()
-
-            operation_task.cancel()
-            await asyncio.gather(operation_task, return_exceptions=True)
-            if operation_task.cancelled():
-                return None, self._stop_event.is_set()
-            return operation_task.result(), self._stop_event.is_set()
-
-        except asyncio.CancelledError:
-            operation_task.cancel()
-            await asyncio.gather(operation_task, return_exceptions=True)
-            if (
-                on_cancelled_result is not None
-                and not operation_task.cancelled()
-                and operation_task.exception() is None
-            ):
-                on_cancelled_result(operation_task.result())
-            raise
-
-    async def _sleep_until_stop_event(self, timeout: float) -> None:
-        with suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(self._stop_event.wait(), timeout=timeout)
-
-    async def _wait_for_first_event_or_timeout(
-        self,
-        *events: asyncio.Event,
-        timeout: float | None = None,
-    ) -> asyncio.Event | None:
-        for event in events:
-            if event.is_set():
-                return event
-
-        task_to_event: dict[asyncio.Task[bool], asyncio.Event] = {
-            asyncio.create_task(event.wait()): event for event in events
-        }
-
-        try:
-            done, _ = await asyncio.wait(
-                task_to_event.keys(),
-                timeout=timeout,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-
-            if not done:
-                return None
-
-            finished_task = next(iter(done))
-            return task_to_event[finished_task]
-        finally:
-            for task in task_to_event:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*task_to_event.keys(), return_exceptions=True)
 
     async def get_one(
         self,
@@ -715,7 +722,7 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
                 return None
             return self._rate
 
-    class FetchSchedule:
+    class FetchScheduler:
         def __init__(
             self,
             min_interval: float | None,
@@ -741,7 +748,7 @@ class SqlBrokerSubscriber(TasksMixin, SubscriberUsecase[SqlBrokerInnerMessage]):
             self._min_expected_fetch_size = min_expected_fetch_size
             self._empty_interval = 0.0
 
-        def update(self, received_count: int, requested_count: int, completed_at: float) -> None:
+        def log_fetch(self, received_count: int, requested_count: int, completed_at: float) -> None:
             self._publication_rate_estimator.update(
                 received_count=received_count,
                 requested_count=requested_count,
@@ -784,11 +791,15 @@ class SqlBrokerBatchSubscriber(SqlBrokerSubscriber):
         super().__init__(config, specification, calls)
         self._setup_batch_parser(config)
         self._batch_max_records = config.batch_max_records
-        self._processing_count = 0
         self._batch_timeout = (
             config.max_fetch_interval * config._batch_max_accumulation_timeout_factor
             + 0.005
         )
+
+    @override
+    def _reset_runtime_state(self) -> None:
+        super()._reset_runtime_state()
+        self._processing_count = 0
 
     def _setup_batch_parser(self, config: "SqlBrokerSubscriberConfig") -> None:
         config.parser = self.parser.parse_batch
@@ -799,7 +810,6 @@ class SqlBrokerBatchSubscriber(SqlBrokerSubscriber):
     @property
     @override
     def _pending_count(self) -> int:
-        # Messages being gathered remain pending until their batch handler starts.
         return self._not_processed_count - self._processing_count
 
     @property
@@ -815,7 +825,7 @@ class SqlBrokerBatchSubscriber(SqlBrokerSubscriber):
     async def _gather_message(
         self, batch: list[SqlBrokerInnerMessage], timeout: float | None = None
     ) -> bool:
-        message, stopped = await self._wait_until_stop_event(
+        message, stopped = await self._await_unless_stopped(
             self._pending_queue.get(),
             timeout=timeout,
             on_cancelled_result=batch.append,
@@ -860,7 +870,7 @@ class SqlBrokerBatchSubscriber(SqlBrokerSubscriber):
                 self._requeue_batch(batch)
                 break
 
-            self._processing_count = len(batch)
+            self._processing_count += len(batch)
             self._wake_fetch_and_flush_loops()
 
             to_process: list[SqlBrokerInnerMessage] = []
@@ -893,5 +903,5 @@ class SqlBrokerBatchSubscriber(SqlBrokerSubscriber):
                     self._buffer_for_flush(message)
                     self._pending_queue.task_done()
 
-                self._processing_count = 0
+                self._processing_count -= len(batch)
                 self._wake_fetch_and_flush_loops()

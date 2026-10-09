@@ -92,7 +92,7 @@ def test_same_timestamp_preserves_arrivals_for_next_observation() -> None:
 
 
 def test_fetch_schedule_uses_smoothed_publication_rate() -> None:
-    schedule = SqlBrokerSubscriber.FetchSchedule(
+    schedule = SqlBrokerSubscriber.FetchScheduler(
         min_interval=0,
         max_interval=1,
         backoff_seed=0.01,
@@ -101,9 +101,9 @@ def test_fetch_schedule_uses_smoothed_publication_rate() -> None:
         half_life_factor=1,
         min_expected_fetch_size=1,
     )
-    schedule.update(received_count=0, requested_count=100, completed_at=0)
-    schedule.update(received_count=10, requested_count=100, completed_at=1)
+    schedule.log_fetch(received_count=0, requested_count=100, completed_at=0)
+    schedule.log_fetch(received_count=10, requested_count=100, completed_at=1)
     assert schedule.next_fetch_at == pytest.approx(1.1)
 
-    schedule.update(received_count=30, requested_count=100, completed_at=2)
+    schedule.log_fetch(received_count=30, requested_count=100, completed_at=2)
     assert schedule.next_fetch_at == pytest.approx(2.05)

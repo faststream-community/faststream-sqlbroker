@@ -57,7 +57,7 @@ async def test_shutdown_recovers_dequeued_message(
             else:
                 received.append(message)
 
-        original_wait = subscriber._wait_until_stop_event
+        original_wait = subscriber._await_unless_stopped
         getter_tasks: list[asyncio.Task[SqlBrokerInnerMessage]] = []
         shutdown_task: asyncio.Task[None] | None = None
         shutdown_scheduled = asyncio.Event()
@@ -160,7 +160,7 @@ async def test_wait_until_stop_event_cleans_up_pending_getter(
     recovered: list[int] = []
     getter_task = asyncio.create_task(queue.get())
     waiter_task = asyncio.create_task(
-        waiting_subscriber._wait_until_stop_event(
+        waiting_subscriber._await_unless_stopped(
             getter_task,
             timeout=0 if exit_reason == "timeout" else None,
             on_cancelled_result=recovered.append,

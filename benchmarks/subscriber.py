@@ -1,14 +1,19 @@
 """Subscriber throughput and flow-control benchmark.
 
-Runs a real SqlBroker subscriber in real time. Its client is either a fake one,
-which keeps messages in memory and sleeps for the configured fetch and flush
-latencies, or the real one, which talks to the database selected by --database.
-Each message's handler burns CPU, then awaits a sleep, then inserts rows in one
-transaction on the broker's engine; each part is sized by a case field.
+Runs --brokers real SqlBrokers in real time, each with one subscriber of the same
+queue. Each broker has its own engine and client, but all run in one event loop,
+so their handlers' CPU work shares one core. The client is either a fake one,
+which keeps messages in memory shared by all brokers and sleeps for the configured
+fetch and flush latencies, or the real one, which talks to the database selected
+by --database. Each message's handler burns CPU, then awaits a sleep, then inserts
+rows in one transaction on its broker's engine; each part is sized by a case field.
+A --batch handler burns CPU for each message of its batch, but sleeps and inserts
+once per batch, with a row for each message in every insert.
 
     uv run python benchmarks/subscriber.py
-    uv run python benchmarks/subscriber.py default db-handler --client real
+    uv run python benchmarks/subscriber.py default db-handler-backlog --client real
     uv run python benchmarks/subscriber.py default --workers 20 --handler-queries 1
+    uv run python benchmarks/subscriber.py default --brokers 3
     uv run python benchmarks/subscriber.py --key before-change
     uv run python benchmarks/subscriber.py --compare before-change
 
@@ -18,15 +23,18 @@ Postgres and MySQL use the URLs from docker-compose.yaml. --url replaces that UR
 Arrivals are Poisson, and their rate is scaled by an --arrival-jitter sample
 redrawn every --arrival-jitter-period seconds.
 
-Metrics cover the middle 80% of completions for a backlog, or of the publishing
-time for arrivals:
+Metrics cover all brokers and the middle 80% of completions for a backlog, or of
+the publishing time for arrivals:
   msg/s                  processed messages per second
-  util                   mean share of workers inside the handler
+  util                   mean share of all workers inside the handler
   fetch/1k, flush/1k     client calls per 1000 processed messages
   avg fetch, avg flush   messages per call, excluding empty fetches
   fetch ms, flush ms     mean client call latency
-  pending                mean fetched messages not yet picked up by a worker
-  unpersisted            mean fetched messages whose final state is not yet flushed
+  pending                mean fetched messages not yet picked up by a worker,
+                         per broker
+  unpersisted            mean fetched messages whose final state is not yet
+                         flushed, per broker
+  avg batch              messages per handler call (batch only)
   wait ms, p99 ms        publish to handler start (arrivals only)
 
 Each case's metrics are saved to the --results file under --key, the start time
@@ -47,7 +55,7 @@ import statistics
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
-from dataclasses import asdict, dataclass, fields, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -65,7 +73,7 @@ from sqlalchemy import (
     make_url,
 )
 from sqlalchemy.dialects import mysql
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from faststream_sqlbroker import SqlBroker, SqlBrokerSchemaConfig, SqlBrokerSchemaType
 from faststream_sqlbroker.sqlbroker.message import (
@@ -143,6 +151,7 @@ class Jitter(str, Enum):
 
 @dataclass
 class Case:
+    brokers: int = 1
     workers: int = 10
     fetch_size: int = 100
     max_not_processed_factor: float = 1.5
@@ -153,6 +162,7 @@ class Case:
     max_flush_interval: float = 0.5
     _early_capacity_flush_factor: float = 0.5
 
+    batch: bool = False  # requires one worker
     handler_cpu: float = 0.0
     handler_sleep: float = 0.005
     handler_queries: int = 0
@@ -181,6 +191,7 @@ CASES = {
     "default": Case(),
     "slow-db": Case(fetch_latency=0.02, flush_latency=0.02),
     "many-workers": Case(workers=40, handler_sleep=0.02),
+    "many-brokers": Case(brokers=4, handler_sleep=0.02),
     "tight-capacity": Case(max_not_processed_factor=1.25, max_not_persisted_factor=1.25),
     "jitter": Case(handler_jitter=Jitter.EXP, latency_jitter=Jitter.LOGNORMAL),
     "arrivals": Case(
@@ -190,6 +201,13 @@ CASES = {
     "cpu-handler": Case(handler_cpu=0.0002, handler_sleep=0.0048),
     "db-handler-backlog": Case(handler_sleep=0, handler_queries=2, messages=2_000),
     "db-handler-arrivals": Case(handler_sleep=0, handler_queries=2, messages=0, arrival_rate=1000, arrival_jitter=Jitter.EXP),
+    "batch": Case(workers=1, batch=True, handler_sleep=0.02),
+    "batch-arrivals": Case(
+        batch=True,
+        handler_sleep=0.02,
+        arrival_rate=1000,
+        arrival_jitter=Jitter.EXP,
+    ),
 }
 
 
@@ -286,12 +304,18 @@ class Trace:
     persisted_at: float = math.inf
 
 
+@dataclass
+class Recording:
+    traces: dict[int, Trace] = field(default_factory=dict)
+    fetches: list[Call] = field(default_factory=list)
+    flushes: list[Call] = field(default_factory=list)
+    handler_calls: list[Call] = field(default_factory=list)
+
+
 class RecordingClient:
-    def __init__(self, client: Any) -> None:
+    def __init__(self, client: Any, recording: Recording) -> None:
         self._client = client
-        self.traces: dict[int, Trace] = {}
-        self.fetches: list[Call] = []
-        self.flushes: list[Call] = []
+        self._recording = recording
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._client, name)
@@ -302,9 +326,11 @@ class RecordingClient:
         started_at = time.perf_counter()
         messages = await self._client.fetch(queues, limit=limit)
         finished_at = time.perf_counter()
-        self.fetches.append(Call(started_at, finished_at - started_at, len(messages)))
+        self._recording.fetches.append(
+            Call(started_at, finished_at - started_at, len(messages))
+        )
         for message in messages:
-            self.traces[message.id] = Trace(fetched_at=finished_at)
+            self._recording.traces[message.id] = Trace(fetched_at=finished_at)
         return messages
 
     async def retry(self, messages: Sequence[SqlBrokerInnerMessage]) -> None:
@@ -327,87 +353,133 @@ class RecordingClient:
         await call
         finished_at = time.perf_counter()
         if messages:
-            self.flushes.append(Call(started_at, finished_at - started_at, len(messages)))
+            self._recording.flushes.append(
+                Call(started_at, finished_at - started_at, len(messages))
+            )
         for message in messages:
-            self.traces[message.id].persisted_at = finished_at
+            self._recording.traces[message.id].persisted_at = finished_at
+
+
+class Workload:
+    def __init__(self, case: Case, recording: Recording) -> None:
+        self.finished_at: list[float] = []
+        self.all_finished = asyncio.Event()
+        self._case = case
+        self._recording = recording
+        self._jitter = jitter(case.handler_jitter, f"{case.seed}:handler")
+
+    async def process(
+        self, engine: AsyncEngine, message_ids: list[int], published_at: list[float]
+    ) -> None:
+        case = self._case
+        traces = [self._recording.traces[message_id] for message_id in message_ids]
+        started_at = time.perf_counter()
+        for trace, published in zip(traces, published_at, strict=True):
+            trace.published_at = published
+            trace.started_at = started_at
+        try:
+            factor = self._jitter()
+            spin(case.handler_cpu * factor * len(message_ids))
+            await asyncio.sleep(case.handler_sleep * factor)
+            if case.handler_queries:
+                rows = [{"message_id": message_id} for message_id in message_ids]
+                async with engine.begin() as connection:
+                    for _ in range(case.handler_queries):
+                        await connection.execute(insert(WORK_TABLE).values(rows))
+        finally:
+            stopped_at = time.perf_counter()
+            self._recording.handler_calls.append(
+                Call(started_at, stopped_at - started_at, len(message_ids))
+            )
+            for trace in traces:
+                trace.finished_at = stopped_at
+            self.finished_at.extend([stopped_at] * len(traces))
+            # Redelivered messages finish more than once.
+            if len(self.finished_at) >= case.messages:
+                self.all_finished.set()
 
 
 async def run_case(case: Case, client_kind: ClientKind, url: str) -> dict[str, float]:
-    # Handlers that query must not starve the broker's own calls of connections.
-    engine = create_async_engine(url, pool_size=case.workers + 5)
-    async with engine.begin() as connection:
+    # Handlers that query must not starve their broker's own calls of connections.
+    engines = [
+        create_async_engine(url, pool_size=case.workers + 5) for _ in range(case.brokers)
+    ]
+    async with engines[0].begin() as connection:
         await connection.run_sync(MESSAGE_TABLE.metadata.create_all)
         await connection.execute(delete(MESSAGE_TABLE))
         await connection.execute(delete(WORK_TABLE))
 
-    broker = SqlBroker(
-        engine=engine, schema=SCHEMA, validate_schema_on_start=False, logger=LOGGER
-    )
-    await broker.connect()
-    config = broker.config.broker_config
-    recorder = RecordingClient(
-        config.client if client_kind is ClientKind.REAL else FakeClient(case)
-    )
-    config.client = recorder
+    recording = Recording()
+    fake_client = FakeClient(case)
+    workload = Workload(case, recording)
 
-    handler_jitter = jitter(case.handler_jitter, f"{case.seed}:handler")
-    finished_at: list[float] = []
-    all_finished = asyncio.Event()
+    async def create_broker(engine: AsyncEngine) -> SqlBroker:
+        broker = SqlBroker(
+            engine=engine, schema=SCHEMA, validate_schema_on_start=False, logger=LOGGER
+        )
+        await broker.connect()
+        config = broker.config.broker_config
+        config.client = RecordingClient(
+            config.client if client_kind is ClientKind.REAL else fake_client, recording
+        )
 
-    @broker.subscriber(
-        queues=[QUEUE],
-        max_workers=case.workers,
-        fetch_size=case.fetch_size,
-        max_not_processed_factor=case.max_not_processed_factor,
-        max_not_persisted_factor=case.max_not_persisted_factor,
-        min_fetch_interval=case.min_fetch_interval,
-        max_fetch_interval=case.max_fetch_interval,
-        min_flush_interval=case.min_flush_interval,
-        max_flush_interval=case.max_flush_interval,
-        _early_capacity_flush_factor=case._early_capacity_flush_factor,
-        retain_in_archive_on_ack=False,
-        retain_in_archive_on_reject=False,
-    )
-    async def handle(published_at: float) -> None:
+        subscriber = broker.subscriber(
+            queues=[QUEUE],
+            max_workers=case.workers,
+            fetch_size=case.fetch_size,
+            max_not_processed_factor=case.max_not_processed_factor,
+            max_not_persisted_factor=case.max_not_persisted_factor,
+            min_fetch_interval=case.min_fetch_interval,
+            max_fetch_interval=case.max_fetch_interval,
+            min_flush_interval=case.min_flush_interval,
+            max_flush_interval=case.max_flush_interval,
+            batch=case.batch,
+            _early_capacity_flush_factor=case._early_capacity_flush_factor,
+            retain_in_archive_on_ack=False,
+            retain_in_archive_on_reject=False,
+        )
+
         # Injecting the message as a parameter would resolve it in a worker thread.
-        message_id = broker.context.get_local("message").raw_message.id
-        trace = recorder.traces[message_id]
-        trace.published_at = published_at
-        trace.started_at = time.perf_counter()
-        try:
-            factor = handler_jitter()
-            spin(case.handler_cpu * factor)
-            await asyncio.sleep(case.handler_sleep * factor)
-            if case.handler_queries:
-                async with engine.begin() as connection:
-                    for _ in range(case.handler_queries):
-                        await connection.execute(
-                            insert(WORK_TABLE).values(message_id=message_id)
-                        )
-        finally:
-            trace.finished_at = time.perf_counter()
-            finished_at.append(trace.finished_at)
-            if len(finished_at) == case.messages:
-                all_finished.set()
+        if case.batch:
 
+            @subscriber
+            async def handle_batch(published_at: list[float]) -> None:
+                messages = broker.context.get_local("message").raw_message
+                await workload.process(
+                    engine, [message.id for message in messages], published_at
+                )
+
+        else:
+
+            @subscriber
+            async def handle(published_at: float) -> None:
+                message = broker.context.get_local("message").raw_message
+                await workload.process(engine, [message.id], [published_at])
+
+        return broker
+
+    brokers = [await create_broker(engine) for engine in engines]
+    # Every broker's client reaches the same database or fake backlog.
+    publisher = brokers[0]
     if case.arrival_rate:
-        await broker.start()
+        await asyncio.gather(*(broker.start() for broker in brokers))
         started_at = time.perf_counter()
-        await publish_arrivals(broker, case, until=started_at + case.duration)
+        await publish_arrivals(publisher, case, until=started_at + case.duration)
         window = started_at + 0.1 * case.duration, started_at + 0.9 * case.duration
     else:
         published_at = time.perf_counter()
         for offset in range(0, case.messages, PUBLISH_CHUNK_SIZE):
             chunk_size = min(PUBLISH_CHUNK_SIZE, case.messages - offset)
-            await broker.publish_batch(*[published_at] * chunk_size, queue=QUEUE)
-        await broker.start()
-        await all_finished.wait()
+            await publisher.publish_batch(*[published_at] * chunk_size, queue=QUEUE)
+        await asyncio.gather(*(broker.start() for broker in brokers))
+        await workload.all_finished.wait()
+        finished_at = workload.finished_at
         window = (
             finished_at[len(finished_at) // 10],
             finished_at[len(finished_at) * 9 // 10],
         )
-    await broker.stop()
-    return summarize(case, recorder, *window)
+    await asyncio.gather(*(broker.stop() for broker in brokers))
+    return summarize(case, recording, *window)
 
 
 async def publish_arrivals(broker: SqlBroker, case: Case, until: float) -> None:
@@ -446,7 +518,7 @@ def arrival_times(case: Case, start: float) -> Iterator[float]:
 
 
 def summarize(
-    case: Case, recorder: RecordingClient, start: float, end: float
+    case: Case, recording: Recording, start: float, end: float
 ) -> dict[str, float]:
     def in_window(moment: float) -> bool:
         return start <= moment < end
@@ -455,27 +527,37 @@ def summarize(
         overlaps = (min(stop, end) - max(begin, start) for begin, stop in intervals)
         return sum(overlap for overlap in overlaps if overlap > 0) / (end - start)
 
-    traces = recorder.traces.values()
+    traces = recording.traces.values()
     processed = sum(in_window(trace.finished_at) for trace in traces)
-    fetches = [call for call in recorder.fetches if in_window(call.started_at)]
-    flushes = [call for call in recorder.flushes if in_window(call.started_at)]
+    fetches = [call for call in recording.fetches if in_window(call.started_at)]
+    flushes = [call for call in recording.flushes if in_window(call.started_at)]
+    handler_calls = recording.handler_calls
     metrics = {
         "msg/s": processed / (end - start),
-        "util": mean_count((trace.started_at, trace.finished_at) for trace in traces)
-        / case.workers,
+        "util": mean_count(
+            (call.started_at, call.started_at + call.latency) for call in handler_calls
+        )
+        / (case.brokers * case.workers),
         "fetch/1k": 1000 * len(fetches) / processed,
         "avg fetch": statistics.fmean(call.size for call in fetches if call.size),
         "fetch ms": 1000 * statistics.fmean(call.latency for call in fetches),
         "flush/1k": 1000 * len(flushes) / processed,
         "avg flush": statistics.fmean(call.size for call in flushes),
         "flush ms": 1000 * statistics.fmean(call.latency for call in flushes),
-        "pending": mean_count((trace.fetched_at, trace.started_at) for trace in traces),
+        "pending": mean_count((trace.fetched_at, trace.started_at) for trace in traces)
+        / case.brokers,
         "unpersisted": mean_count(
             (trace.fetched_at, trace.persisted_at) for trace in traces
-        ),
+        )
+        / case.brokers,
+        "avg batch": math.nan,
         "wait ms": math.nan,
         "p99 ms": math.nan,
     }
+    if case.batch:
+        metrics["avg batch"] = statistics.fmean(
+            call.size for call in handler_calls if in_window(call.started_at)
+        )
     if case.arrival_rate:
         waits = [
             trace.started_at - trace.published_at
