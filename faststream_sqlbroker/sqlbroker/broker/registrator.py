@@ -36,6 +36,7 @@ FETCH_BACKOFF_FACTOR_DEFAULT = 2
 PUBLICATION_RATE_STALE_AFTER_FACTOR_DEFAULT = 4
 PUBLICATION_RATE_HALF_LIFE_FACTOR_DEFAULT = 1
 MIN_EXPECTED_FETCH_SIZE_DEFAULT = 1
+FETCH_INTERVAL_HEADROOM_FACTOR_DEFAULT = 1.5
 LATENCY_AVERAGING_WINDOW_DEFAULT = 20
 DEFAULT_REFILL_THRESHOLD_TO_WORKER_COUNT_FACTOR_DEFAULT = 2
 REFILL_THRESHOLD_MARGIN_DEFAULT = 0
@@ -77,6 +78,7 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
             PUBLICATION_RATE_HALF_LIFE_FACTOR_DEFAULT
         ),
         _min_expected_fetch_size: int = MIN_EXPECTED_FETCH_SIZE_DEFAULT,
+        _fetch_interval_headroom_factor: float = FETCH_INTERVAL_HEADROOM_FACTOR_DEFAULT,
         _latency_averaging_window: int = LATENCY_AVERAGING_WINDOW_DEFAULT,
         _default_refill_threshold_to_worker_count_factor: float = (
             DEFAULT_REFILL_THRESHOLD_TO_WORKER_COUNT_FACTOR_DEFAULT
@@ -156,11 +158,13 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
             at-least-once processing semantics.
         batch:
             Call the handler once per group of messages rather than once per
-            message. Requires `max_workers=1`.
+            message.
         batch_max_records:
             Maximum number of messages in a single handler batch. Must not
             exceed `fetch_size` multiplied by either
-            `max_not_processed_factor` or `max_not_persisted_factor`.
+            `max_not_processed_factor` or `max_not_persisted_factor`. If
+            `max_workers` times this value exceeds either product, not all
+            workers can handle full batches at once, and a warning is emitted.
         retain_in_archive_on_ack:
             Acked messages, in addition to being removed from the primary table,
             are also persisted in the archive table. Requires the broker to
@@ -187,6 +191,10 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
             Number of messages a publication-rate estimate aims to accumulate
             before the next fetch. The resulting interval does not exceed
             `max_fetch_interval`.
+        _fetch_interval_headroom_factor:
+            Multiplier for the interval in which a publication-rate estimate
+            expects `_min_expected_fetch_size` messages to accumulate. The
+            resulting interval does not exceed `max_fetch_interval`.
         _latency_averaging_window:
             Number of samples in the moving average of fetch latency, flush
             latency, and handler duration.
@@ -242,6 +250,7 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
             _publication_rate_stale_after_factor=_publication_rate_stale_after_factor,
             _publication_rate_half_life_factor=_publication_rate_half_life_factor,
             _min_expected_fetch_size=_min_expected_fetch_size,
+            _fetch_interval_headroom_factor=_fetch_interval_headroom_factor,
             _latency_averaging_window=_latency_averaging_window,
             _default_refill_threshold_to_worker_count_factor=(
                 _default_refill_threshold_to_worker_count_factor

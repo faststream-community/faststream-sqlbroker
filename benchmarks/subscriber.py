@@ -162,7 +162,10 @@ class Case:
     max_flush_interval: float = 0.5
     _early_capacity_flush_factor: float = 0.5
 
-    batch: bool = False  # requires one worker
+    batch: bool = False
+    batch_max_records: int | None = None
+    _batch_max_accumulation_timeout_factor: float = 0.0
+    
     handler_cpu: float = 0.0
     handler_sleep: float = 0.005
     handler_queries: int = 0
@@ -188,25 +191,96 @@ class ClientKind(str, Enum):
 
 
 CASES = {
-    "default": Case(),
-    "slow-db": Case(fetch_latency=0.02, flush_latency=0.02),
-    "many-workers": Case(workers=40, handler_sleep=0.02),
-    "many-brokers": Case(brokers=4, handler_sleep=0.02),
-    "tight-capacity": Case(max_not_processed_factor=1.25, max_not_persisted_factor=1.25),
-    "jitter": Case(handler_jitter=Jitter.EXP, latency_jitter=Jitter.LOGNORMAL),
+    # A backlog that 10 workers with 5 ms handlers drain at up to 2,000 msg/s: the
+    # baseline for how busy flow control keeps the workers (util) and how few client
+    # calls it needs per message (fetch/1k, flush/1k).
+    "backlog-default": Case(),
+    #
+    # Fake client calls four times slower raise the refill threshold, so fetches start
+    # earlier: whether the workers stay as busy as in default, and at the cost of how
+    # many more and smaller fetches.
+    "backlog-slow-db": Case(fetch_latency=0.02, flush_latency=0.02),
+    #
+    # 40 workers with 20 ms handlers keep the 2,000 msg/s capacity of default, but the
+    # 40 messages inside handlers take a large share of the 150-message not-processed
+    # cap: whether fetches still keep every worker busy.
+    "backlog-many-workers": Case(workers=40, handler_sleep=0.02),
+    #
+    # Four brokers of 500 msg/s each drain one queue: how splitting the throughput of
+    # default among subscribers changes their client calls per message and, with the
+    # real client, how much their concurrent fetches contend.
+    "backlog-many-brokers": Case(brokers=4, handler_sleep=0.02),
+    #
+    # Caps of 125 messages leave room for only 25 beyond a 100-message fetch, so fetches
+    # wait on flushes to free the not-persisted cap: whether early capacity flushes keep
+    # the workers busy, and how many more flushes that takes.
+    "backlog-tight-capacity": Case(max_not_processed_factor=1.25, max_not_persisted_factor=1.25),
+    #
+    # Steady arrivals at 70% of the capacity of default, with exponential handler
+    # durations and lognormal client latencies: the latency from publish to handler
+    # start (wait ms, p99 ms), and the fetches per message it takes to keep it low.
     "arrivals": Case(
         arrival_rate=1400, handler_jitter=Jitter.EXP, latency_jitter=Jitter.LOGNORMAL
     ),
-    "bursty-arrivals": Case(arrival_rate=1000, arrival_jitter=Jitter.EXP),
-    "cpu-handler": Case(handler_cpu=0.0002, handler_sleep=0.0048),
-    "db-handler-backlog": Case(handler_sleep=0, handler_queries=2, messages=2_000),
-    "db-handler-arrivals": Case(handler_sleep=0, handler_queries=2, messages=0, arrival_rate=1000, arrival_jitter=Jitter.EXP),
-    "batch": Case(workers=1, batch=True, handler_sleep=0.02),
-    "batch-arrivals": Case(
-        batch=True,
-        handler_sleep=0.02,
+    #
+    # Arrivals averaging 1,000 msg/s at a rate redrawn every 0.5 s, from lulls to bursts
+    # beyond capacity: how fetch scheduling adapts to a changing publication rate, in
+    # the latency through bursts and the fetches per message through lulls.
+    "arrivals-bursty": Case(arrival_rate=1000, arrival_jitter=Jitter.EXP),
+    #
+    # Arrivals at 50 msg/s, a couple per fetch, leave the fetch interval to the
+    # publication-rate estimate and the backoff after empty fetches: the balance they
+    # strike between latency and fetches per message.
+    "arrivals-sparse": Case(arrival_rate=50),
+    #
+    # Handlers that return at once leave the broker's own per-message work and its
+    # fetch pipeline as the only limits: msg/s is the ceiling of one subscriber.
+    "backlog-noop-handler": Case(handler_sleep=0, messages=50_000),
+    #
+    # Handlers as long as in default, but each holding the event loop for 0.2 ms, 40%
+    # of the core at 2,000 msg/s: whether the broker's own loops fall behind, which
+    # would show as flow-control metrics departing from default.
+    "backlog-cpu-handler": Case(handler_cpu=0.0002, handler_sleep=0.0048),
+    #
+    # Handlers that run two inserts in a transaction on the broker's engine instead of
+    # sleeping: with the real client, how much their load on the database slows the
+    # broker's own calls (fetch ms, flush ms) and so the workers.
+    "backlog-db-handler": Case(handler_sleep=0, handler_queries=2, messages=2_000),
+    #
+    # The same handlers under bursty arrivals averaging 1,000 msg/s: how that
+    # contention shows in the latency.
+    "arrivals-db-handler": Case(
+        handler_sleep=0,
+        handler_queries=2,
+        messages=0,
         arrival_rate=1000,
         arrival_jitter=Jitter.EXP,
+    ),
+    #
+    # One worker handles batches of up to 100 messages in 20 ms, up to 5,000 msg/s,
+    # while its batch takes 100 of the 150-message not-processed cap: how full flow
+    # control keeps the batches (avg batch).
+    "batch-backlog": Case(workers=1, batch=True, handler_sleep=0.02),
+    #
+    # Four workers take turns gathering batches of up to 25 messages, with the same
+    # 5,000 msg/s capacity as batch: how full the batches stay and how busy the
+    # workers are compared with one large batch at a time.
+    "batch-backlog-workers": Case(
+        workers=4, batch=True, batch_max_records=25, handler_sleep=0.02
+    ),
+    #
+    # db-handler-arrivals with one transaction per batch rather than per message: how
+    # much batching cuts the latency and the workers' time inside handlers.
+    "batch-arrivals-db-handler": Case(
+        handler_sleep=0,
+        handler_queries=2,
+        messages=0,
+        arrival_rate=1000,
+        arrival_jitter=Jitter.EXP,
+        batch=True,
+        max_not_processed_factor=10,
+        max_not_persisted_factor=10,
+        batch_max_records=10
     ),
 }
 
@@ -434,7 +508,11 @@ async def run_case(case: Case, client_kind: ClientKind, url: str) -> dict[str, f
             min_flush_interval=case.min_flush_interval,
             max_flush_interval=case.max_flush_interval,
             batch=case.batch,
+            batch_max_records=case.batch_max_records,
             _early_capacity_flush_factor=case._early_capacity_flush_factor,
+            _batch_max_accumulation_timeout_factor=(
+                case._batch_max_accumulation_timeout_factor
+            ),
             retain_in_archive_on_ack=False,
             retain_in_archive_on_reject=False,
         )

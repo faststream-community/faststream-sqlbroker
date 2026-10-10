@@ -36,6 +36,7 @@ class SqlBrokerSubscriberConfig(SubscriberUsecaseConfig):
     _publication_rate_stale_after_factor: float
     _publication_rate_half_life_factor: float
     _min_expected_fetch_size: int
+    _fetch_interval_headroom_factor: float
     _latency_averaging_window: int
     _default_refill_threshold_to_worker_count_factor: float
     _refill_threshold_margin: int
@@ -58,10 +59,6 @@ class SqlBrokerSubscriberConfig(SubscriberUsecaseConfig):
             )
             raise SetupError(msg)
 
-        if self.batch and self.max_workers != 1:
-            msg = "batch=True requires max_workers=1"
-            raise SetupError(msg)
-
         if self.batch and not (
             self.batch_max_records <= self.fetch_size * self.max_not_processed_factor
         ):
@@ -79,6 +76,21 @@ class SqlBrokerSubscriberConfig(SubscriberUsecaseConfig):
                 "fetch_size * max_not_persisted_factor"
             )
             raise SetupError(msg)
+
+        if self.batch and self.max_workers * self.batch_max_records > (
+            self.fetch_size
+            * min(self.max_not_processed_factor, self.max_not_persisted_factor)
+        ):
+            warnings.warn(
+                "Be aware that messages in batches being handled count toward the "
+                "acquired-but-not-yet-processed and acquired-but-not-yet-persisted "
+                "caps, so all workers can handle full batches at once only if both "
+                "fetch_size * max_not_processed_factor and "
+                "fetch_size * max_not_persisted_factor are at least "
+                "max_workers * batch_max_records.",
+                UserWarning,
+                stacklevel=4,
+            )
 
         if self.max_not_persisted_factor < self.max_not_processed_factor:
             warnings.warn(

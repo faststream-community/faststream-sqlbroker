@@ -53,6 +53,7 @@ async def test_subscriber_defaults(broker: SqlBroker) -> None:
     assert subscriber.config._publication_rate_stale_after_factor == 4
     assert subscriber.config._publication_rate_half_life_factor == 1
     assert subscriber.config._min_expected_fetch_size == 1
+    assert subscriber.config._fetch_interval_headroom_factor == 1.5
     assert subscriber.config._latency_averaging_window == 20
     assert subscriber.config._refill_threshold_margin == 0
     assert subscriber.config._min_refill_target_to_threshold_factor == 2
@@ -185,24 +186,6 @@ async def test_warn_when_batch_params_with_batch_false(
 
 
 @pytest.mark.asyncio()
-async def test_fail_when_batch_with_max_workers_gt_1(broker: SqlBroker) -> None:
-    with pytest.raises(SetupError, match="batch=True requires max_workers=1"):
-        broker.subscriber(
-            queues=["test"],
-            max_workers=2,
-            retry_strategy=NoRetryStrategy(),
-            max_fetch_interval=1.0,
-            min_fetch_interval=0.1,
-            fetch_size=10,
-            max_not_processed_factor=1.0,
-            max_flush_interval=0.1,
-            release_stuck_interval=10.0,
-            release_stuck_timeout=10.0,
-            batch=True,
-        )
-
-
-@pytest.mark.asyncio()
 async def test_fail_when_batch_max_records_gt_fetch_size_times_max_not_processed_factor(
     broker: SqlBroker,
 ) -> None:
@@ -255,6 +238,43 @@ async def test_fail_when_batch_max_records_gt_fetch_size_times_max_not_persisted
             batch=True,
             batch_max_records=10,
         )
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize(
+    ("max_not_processed_factor", "max_not_persisted_factor", "expected"),
+    (
+        (2.0, 2.0, False),
+        (1.5, 2.0, True),
+        (2.0, 1.5, True),
+    ),
+)
+async def test_warn_when_workers_cannot_handle_full_batches_at_once(
+    broker: SqlBroker,
+    max_not_processed_factor: float,
+    max_not_persisted_factor: float,
+    expected: bool,
+) -> None:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        broker.subscriber(
+            queues=["test"],
+            max_workers=2,
+            max_fetch_interval=1.0,
+            fetch_size=10,
+            max_not_processed_factor=max_not_processed_factor,
+            max_not_persisted_factor=max_not_persisted_factor,
+            max_flush_interval=0.1,
+            batch=True,
+            batch_max_records=10,
+        )
+
+    matched = [
+        warning
+        for warning in caught
+        if "all workers can handle full batches at once" in str(warning.message)
+    ]
+    assert bool(matched) is expected
 
 
 @pytest.mark.asyncio()

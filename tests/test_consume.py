@@ -1205,7 +1205,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
 
         @broker.subscriber(
             queues=["default1"],
-            max_workers=1 if batch else 4,
+            max_workers=4,
             retry_strategy=NoRetryStrategy(),
             max_fetch_interval=10,
             min_fetch_interval=0,
@@ -1837,6 +1837,56 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
 
         assert len(received) == 1
         assert received[0] == [{"message": "hello1"}, {"message": "hello2"}]
+
+    @pytest.mark.asyncio()
+    async def test_consume_batch_concurrency(
+        self,
+        engine: AsyncEngine,
+        recreate_tables: None,
+        broker: SqlBroker,
+    ) -> None:
+        """Workers handled full batches concurrently."""
+        received: list[Any] = []
+
+        @broker.subscriber(
+            queues=["default1"],
+            max_workers=2,
+            retry_strategy=NoRetryStrategy(),
+            max_fetch_interval=10,
+            min_fetch_interval=0,
+            fetch_size=4,
+            max_not_processed_factor=2,
+            max_not_persisted_factor=2,
+            max_flush_interval=0.1,
+            release_stuck_interval=10,
+            release_stuck_timeout=10,
+            batch=True,
+            batch_max_records=4,
+            _batch_max_accumulation_timeout_factor=0,
+            ack_policy=AckPolicy.REJECT_ON_ERROR,
+        )
+        async def handler(bodies: list[dict[str, Any]]) -> None:
+            received.append(bodies)
+            await asyncio.sleep(1)
+
+        await broker.publish_batch(
+            *({"message": f"hello{idx + 1}"} for idx in range(8)),
+            queue="default1",
+        )
+        await broker.start()
+
+        await asyncio.sleep(0.5)
+        assert [len(bodies) for bodies in received] == [4, 4]
+        assert sorted(body["message"] for bodies in received for body in bodies) == (
+            sorted(f"hello{idx + 1}" for idx in range(8))
+        )
+
+        await asyncio.sleep(1)
+        async with engine.begin() as conn:
+            result = await conn.execute(
+                text("SELECT * FROM message_archive WHERE state = 'ACKED';")
+            )
+        assert len(result.all()) == 8
 
     @pytest.mark.asyncio()
     async def test_consume_batch_stop_in_awaited_gathering(

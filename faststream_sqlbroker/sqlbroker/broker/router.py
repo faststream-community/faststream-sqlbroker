@@ -21,6 +21,7 @@ from faststream_sqlbroker.sqlbroker.broker.registrator import (
     EARLY_CAPACITY_FLUSH_FACTOR_DEFAULT,
     FETCH_BACKOFF_FACTOR_DEFAULT,
     FETCH_BACKOFF_SEED_DEFAULT,
+    FETCH_INTERVAL_HEADROOM_FACTOR_DEFAULT,
     LATENCY_AVERAGING_WINDOW_DEFAULT,
     MAX_DELIVERIES_DEFAULT,
     MAX_FLUSHABLE_COUNT_TO_FETCH_SIZE_FACTOR_DEFAULT,
@@ -32,9 +33,9 @@ from faststream_sqlbroker.sqlbroker.broker.registrator import (
     MIN_REFILL_TARGET_TO_THRESHOLD_FACTOR_DEFAULT,
     PUBLICATION_RATE_HALF_LIFE_FACTOR_DEFAULT,
     PUBLICATION_RATE_STALE_AFTER_FACTOR_DEFAULT,
+    REFILL_THRESHOLD_MARGIN_DEFAULT,
     RELEASE_STUCK_INTERVAL_DEFAULT,
     RELEASE_STUCK_TIMEOUT_DEFAULT,
-    REFILL_THRESHOLD_MARGIN_DEFAULT,
     RETAIN_IN_ARCHIVE_ON_ACK_DEFAULT,
     RETAIN_IN_ARCHIVE_ON_REJECT_DEFAULT,
     RETRY_STRATEGY_DEFAULT,
@@ -130,6 +131,7 @@ class SqlBrokerRoute(SubscriberRoute):
             PUBLICATION_RATE_HALF_LIFE_FACTOR_DEFAULT
         ),
         _min_expected_fetch_size: int = MIN_EXPECTED_FETCH_SIZE_DEFAULT,
+        _fetch_interval_headroom_factor: float = FETCH_INTERVAL_HEADROOM_FACTOR_DEFAULT,
         _latency_averaging_window: int = LATENCY_AVERAGING_WINDOW_DEFAULT,
         _default_refill_threshold_to_worker_count_factor: float = (
             DEFAULT_REFILL_THRESHOLD_TO_WORKER_COUNT_FACTOR_DEFAULT
@@ -214,11 +216,14 @@ class SqlBrokerRoute(SubscriberRoute):
                 at-least-once processing semantics.
             batch:
                 Call the handler once per group of messages rather than once per
-                message. Requires `max_workers=1`.
+                message.
             batch_max_records:
                 Maximum number of messages in a single handler batch. Must not
                 exceed `fetch_size` multiplied by either
-                `max_not_processed_factor` or `max_not_persisted_factor`.
+                `max_not_processed_factor` or `max_not_persisted_factor`. If
+                `max_workers` times this value exceeds either product, not all
+                workers can handle full batches at once, and a warning is
+                emitted.
             retain_in_archive_on_ack:
                 Acked messages, in addition to being removed from the primary table,
                 are also persisted in the archive table. Requires the broker to
@@ -245,6 +250,10 @@ class SqlBrokerRoute(SubscriberRoute):
                 Number of messages a publication-rate estimate aims to accumulate
                 before the next fetch. The resulting interval does not exceed
                 `max_fetch_interval`.
+            _fetch_interval_headroom_factor:
+                Multiplier for the interval in which a publication-rate estimate
+                expects `_min_expected_fetch_size` messages to accumulate. The
+                resulting interval does not exceed `max_fetch_interval`.
             _latency_averaging_window:
                 Number of samples in the moving average of fetch latency, flush
                 latency, and handler duration.
@@ -308,6 +317,7 @@ class SqlBrokerRoute(SubscriberRoute):
             _publication_rate_stale_after_factor=_publication_rate_stale_after_factor,
             _publication_rate_half_life_factor=_publication_rate_half_life_factor,
             _min_expected_fetch_size=_min_expected_fetch_size,
+            _fetch_interval_headroom_factor=_fetch_interval_headroom_factor,
             _latency_averaging_window=_latency_averaging_window,
             _default_refill_threshold_to_worker_count_factor=(
                 _default_refill_threshold_to_worker_count_factor

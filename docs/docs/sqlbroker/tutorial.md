@@ -125,6 +125,7 @@ The broker's and publisher's `.publish_batch()` methods insert all messages in a
 - **`_publication_rate_stale_after_factor`** (default: `4`) — Multiplier for `max_fetch_interval` after which a publication-rate estimate is discarded. The effective limit is at least 1 second.
 - **`_publication_rate_half_life_factor`** (default: `1`) — Multiplier for `max_fetch_interval` used as the half-life of the publication-rate estimate. The effective half-life is at least 1 second.
 - **`_min_expected_fetch_size`** (default: `1`) — Number of messages a publication-rate estimate aims to accumulate before the next fetch. The resulting interval does not exceed `max_fetch_interval`.
+- **`_fetch_interval_headroom_factor`** (default: `1.5`) — Multiplier for the interval in which a publication-rate estimate expects `_min_expected_fetch_size` messages to accumulate. The resulting interval does not exceed `max_fetch_interval`.
 - **`_latency_averaging_window`** (default: `20`) — Number of samples in the moving average of fetch latency, flush latency, and handler duration.
 - **`_default_refill_threshold_to_worker_count_factor`** (default: `2`) — Multiplier for `max_workers` that sets the fetch threshold until the first handler duration is measured. A fetch is triggered once the number of queued messages drops to the threshold.
 - **`_refill_threshold_margin`** (default: `0`) — Number of messages added to the fetch threshold after the first handler duration is measured. The measured threshold is how many messages are consumed during a fetch and a flush, plus this margin.
@@ -244,14 +245,16 @@ No retries — the message is marked as [Rejected](#reject){.internal-link} on t
 
 Set `batch=True` to call the handler once per group of messages rather than once per message to amortize per-message overhead (e.g. issue one database query for the whole batch instead of one per message).
 
+With `max_workers` greater than 1, workers gather batches one at a time and handle them concurrently. Messages in batches being handled count toward the acquired-but-not-yet-processed and acquired-but-not-yet-persisted caps, so all workers can handle full batches at once only if both `fetch_size * max_not_processed_factor` and `fetch_size * max_not_persisted_factor` are at least `max_workers * batch_max_records`; otherwise a warning is emitted.
+
 ```python linenums="1"
 {!> docs_src/sqlbroker/batch.py !}
 ```
 
 #### Batch-only subscriber parameters
 
-- **`batch`** (default: `False`) — Call the handler once per group of messages rather than once per message. Requires `max_workers=1`.
-- **`batch_max_records`** (default: `fetch_size`) — Maximum number of messages in a single handler batch. Must not exceed `fetch_size` multiplied by either `max_not_processed_factor` or `max_not_persisted_factor`.
+- **`batch`** (default: `False`) — Call the handler once per group of messages rather than once per message.
+- **`batch_max_records`** (default: `fetch_size`) — Maximum number of messages in a single handler batch. Must not exceed `fetch_size` multiplied by either `max_not_processed_factor` or `max_not_persisted_factor`. If `max_workers` times this value exceeds either product, not all workers can handle full batches at once, and a warning is emitted.
 - **`_batch_max_accumulation_timeout_factor`** (default: `0`) — Multiplier for `max_fetch_interval` used to determine the batch accumulation timeout. The effective timeout is `max_fetch_interval * _batch_max_accumulation_timeout_factor + 5 ms`. The accumulation timer starts when the first message arrives. Messages are collected until either `batch_max_records` is reached or the timer expires.
 
 #### Handler parameters

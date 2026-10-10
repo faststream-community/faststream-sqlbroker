@@ -43,6 +43,7 @@ def create_subscriber(
     _publication_rate_stale_after_factor: float,
     _publication_rate_half_life_factor: float,
     _min_expected_fetch_size: int,
+    _fetch_interval_headroom_factor: float,
     _latency_averaging_window: int,
     _default_refill_threshold_to_worker_count_factor: float,
     _refill_threshold_margin: int,
@@ -77,6 +78,7 @@ def create_subscriber(
         _publication_rate_stale_after_factor=_publication_rate_stale_after_factor,
         _publication_rate_half_life_factor=_publication_rate_half_life_factor,
         _min_expected_fetch_size=_min_expected_fetch_size,
+        _fetch_interval_headroom_factor=_fetch_interval_headroom_factor,
         _latency_averaging_window=_latency_averaging_window,
         _default_refill_threshold_to_worker_count_factor=(
             _default_refill_threshold_to_worker_count_factor

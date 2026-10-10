@@ -57,7 +57,7 @@ class StopAwareWaitMixin:
         | Coroutine[Any, Any, _CoroutineReturnType],
         timeout: float | None = None,
         *,
-        on_cancelled_result: Callable[[_CoroutineReturnType], None] | None = None,
+        on_orphaned_result: Callable[[_CoroutineReturnType], None] | None = None,
     ) -> tuple[_CoroutineReturnType | None, bool]:
         match awaitable:
             case asyncio.Task():
@@ -85,11 +85,11 @@ class StopAwareWaitMixin:
             operation_task.cancel()
             await asyncio.gather(operation_task, return_exceptions=True)
             if (
-                on_cancelled_result is not None
+                on_orphaned_result is not None
                 and not operation_task.cancelled()
                 and operation_task.exception() is None
             ):
-                on_cancelled_result(operation_task.result())
+                on_orphaned_result(operation_task.result())
             raise
 
     async def _sleep_unless_stopped(self, timeout: float) -> None:
@@ -173,6 +173,7 @@ class SqlBrokerSubscriber(
             config._publication_rate_half_life_factor
         )
         self._min_expected_fetch_size = config._min_expected_fetch_size
+        self._fetch_interval_headroom_factor = config._fetch_interval_headroom_factor
         self._latency_averaging_window = config._latency_averaging_window
         self._default_refill_threshold_to_worker_count_factor = (
             config._default_refill_threshold_to_worker_count_factor
@@ -214,6 +215,7 @@ class SqlBrokerSubscriber(
             stale_after_factor=self._publication_rate_stale_after_factor,
             half_life_factor=self._publication_rate_half_life_factor,
             min_expected_fetch_size=self._min_expected_fetch_size,
+            fetch_interval_headroom_factor=self._fetch_interval_headroom_factor,
         )
         self._not_processed_count = 0
         self._not_persisted_count = 0
@@ -393,10 +395,7 @@ class SqlBrokerSubscriber(
 
     async def _worker_loop(self) -> None:
         while True:
-            message, _ = await self._await_unless_stopped(
-                self._pending_queue.get(),
-                on_cancelled_result=self._requeue_fetched_message,
-            )
+            message = await self._await_pending_message_unless_stopped()
             if not message:
                 break
 
@@ -572,6 +571,16 @@ class SqlBrokerSubscriber(
             self._restore_results(to_delete_from_primary, flushable_since)
             raise
 
+    async def _await_pending_message_unless_stopped(
+        self, timeout: float | None = None
+    ) -> SqlBrokerInnerMessage | None:
+        message, _ = await self._await_unless_stopped(
+            self._pending_queue.get(),
+            timeout=timeout,
+            on_orphaned_result=self._requeue_fetched_message,
+        )
+        return message
+
     def _requeue_pending_queue(self) -> None:
         while True:
             try:
@@ -690,7 +699,7 @@ class SqlBrokerSubscriber(
             self._last_observed_at = None
             self._arrivals = 0
 
-        def update(self, received_count: int, requested_count: int, completed_at: float) -> None:
+        def log_fetch(self, received_count: int, requested_count: int, completed_at: float) -> None:
             if (
                 self._last_observed_at is not None
                 and completed_at - self._last_observed_at > self._stale_after
@@ -732,6 +741,7 @@ class SqlBrokerSubscriber(
             stale_after_factor: float,
             half_life_factor: float,
             min_expected_fetch_size: int,
+            fetch_interval_headroom_factor: float,
         ) -> None:
             self.next_fetch_at = 0.0
 
@@ -746,10 +756,11 @@ class SqlBrokerSubscriber(
                 half_life=max(1.0, self._max_interval * half_life_factor),
             )
             self._min_expected_fetch_size = min_expected_fetch_size
+            self._fetch_interval_headroom_factor = fetch_interval_headroom_factor
             self._empty_interval = 0.0
 
         def log_fetch(self, received_count: int, requested_count: int, completed_at: float) -> None:
-            self._publication_rate_estimator.update(
+            self._publication_rate_estimator.log_fetch(
                 received_count=received_count,
                 requested_count=requested_count,
                 completed_at=completed_at,
@@ -771,7 +782,9 @@ class SqlBrokerSubscriber(
                 elif publication_rate := self._publication_rate_estimator.estimate(completed_at):
                     interval = min(
                         self._max_interval,
-                        self._min_expected_fetch_size / publication_rate,
+                        self._fetch_interval_headroom_factor
+                        * self._min_expected_fetch_size
+                        / publication_rate,
                     )
                 else:
                     interval = self._min_interval
@@ -800,6 +813,7 @@ class SqlBrokerBatchSubscriber(SqlBrokerSubscriber):
     def _reset_runtime_state(self) -> None:
         super()._reset_runtime_state()
         self._processing_count = 0
+        self._gather_lock = asyncio.Lock()
 
     def _setup_batch_parser(self, config: "SqlBrokerSubscriberConfig") -> None:
         config.parser = self.parser.parse_batch
@@ -822,36 +836,28 @@ class SqlBrokerBatchSubscriber(SqlBrokerSubscriber):
     def _refill_target(self) -> int:
         return max(super()._refill_target, self._batch_max_records)
 
-    async def _gather_message(
-        self, batch: list[SqlBrokerInnerMessage], timeout: float | None = None
-    ) -> bool:
-        message, stopped = await self._await_unless_stopped(
-            self._pending_queue.get(),
-            timeout=timeout,
-            on_cancelled_result=batch.append,
-        )
-        if message:
-            batch.append(message)
-        return stopped
-
     async def _gather_batch(self) -> list[SqlBrokerInnerMessage]:
         batch: list[SqlBrokerInnerMessage] = []
         try:
-            if await self._gather_message(batch):
-                return batch
+            async with self._gather_lock:
+                if not (message := await self._await_pending_message_unless_stopped()):
+                    return batch
+                batch.append(message)
 
-            deadline = time.monotonic() + self._batch_timeout
+                deadline = time.monotonic() + self._batch_timeout
 
-            while (
-                len(batch) < self._batch_max_records
-                and (remaining := (deadline - time.monotonic())) > 0
-            ):
-                try:
-                    batch.append(self._pending_queue.get_nowait())
-                    continue
-                except asyncio.QueueEmpty:
-                    if await self._gather_message(batch, timeout=remaining):
-                        break
+                while (
+                    len(batch) < self._batch_max_records
+                    and (remaining := (deadline - time.monotonic())) > 0
+                ):
+                    try:
+                        message = self._pending_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        if not (
+                            message := await self._await_pending_message_unless_stopped(timeout=remaining)
+                        ):
+                            break
+                    batch.append(message)
         except asyncio.CancelledError:
             self._requeue_batch(batch)
             raise

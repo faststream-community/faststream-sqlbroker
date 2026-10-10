@@ -19,9 +19,15 @@ pytestmark = [
 
 @pytest.mark.parametrize("graceful_timeout", [0.0, 1.0])
 @pytest.mark.parametrize(
-    ("batch", "shutdown_after"),
-    [(False, 1), (True, 1), (True, 2)],
-    ids=["single", "batch-first", "batch-partial"],
+    ("batch", "max_workers", "shutdown_after"),
+    [(False, 1, 1), (True, 1, 1), (True, 1, 2), (True, 2, 1), (True, 2, 2)],
+    ids=[
+        "single",
+        "batch-first",
+        "batch-partial",
+        "batch-first-2-workers",
+        "batch-partial-2-workers",
+    ],
 )
 async def test_shutdown_recovers_dequeued_message(
     engine: AsyncEngine,
@@ -29,6 +35,7 @@ async def test_shutdown_recovers_dequeued_message(
     monkeypatch: pytest.MonkeyPatch,
     graceful_timeout: float,
     batch: bool,
+    max_workers: int,
     shutdown_after: int,
 ) -> None:
     async with SqlBroker(
@@ -36,6 +43,7 @@ async def test_shutdown_recovers_dequeued_message(
     ) as broker:
         subscriber = broker.subscriber(
             queues=["handoff"],
+            max_workers=max_workers,
             fetch_size=1,
             max_fetch_interval=60,
             min_fetch_interval=0,
@@ -79,7 +87,7 @@ async def test_shutdown_recovers_dequeued_message(
             | Coroutine[Any, Any, SqlBrokerInnerMessage],
             timeout: float | None = None,
             *,
-            on_cancelled_result: Callable[[SqlBrokerInnerMessage], None] | None = None,
+            on_orphaned_result: Callable[[SqlBrokerInnerMessage], None] | None = None,
         ) -> tuple[SqlBrokerInnerMessage | None, bool]:
             getter_task = (
                 awaitable
@@ -94,11 +102,11 @@ async def test_shutdown_recovers_dequeued_message(
             return await original_wait(
                 getter_task,
                 timeout=timeout,
-                on_cancelled_result=on_cancelled_result,
+                on_orphaned_result=on_orphaned_result,
             )
 
         monkeypatch.setattr(
-            subscriber, "_wait_until_stop_event", wait_with_shutdown_at_handoff
+            subscriber, "_await_unless_stopped", wait_with_shutdown_at_handoff
         )
         await broker.publish({"record": 1}, queue="handoff")
         await broker.start()
@@ -153,7 +161,7 @@ async def waiting_subscriber(engine: AsyncEngine) -> AsyncIterator[SqlBrokerSubs
 
 
 @pytest.mark.parametrize("exit_reason", ["cancellation", "stop", "timeout"])
-async def test_wait_until_stop_event_cleans_up_pending_getter(
+async def test_await_unless_stopped_cleans_up_pending_getter(
     waiting_subscriber: SqlBrokerSubscriber, exit_reason: str
 ) -> None:
     queue = asyncio.Queue[int]()
@@ -163,7 +171,7 @@ async def test_wait_until_stop_event_cleans_up_pending_getter(
         waiting_subscriber._await_unless_stopped(
             getter_task,
             timeout=0 if exit_reason == "timeout" else None,
-            on_cancelled_result=recovered.append,
+            on_orphaned_result=recovered.append,
         )
     )
     try:
