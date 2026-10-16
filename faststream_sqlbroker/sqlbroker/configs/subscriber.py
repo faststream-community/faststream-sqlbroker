@@ -20,6 +20,7 @@ class SqlBrokerSubscriberConfig(SubscriberUsecaseConfig):
     fetch_size: int
     max_fetch_interval: float
     min_fetch_interval: float | None
+    notifications_max_fetch_interval: float | None
     max_not_processed_factor: float
     max_not_persisted_factor: float
     max_flush_interval: float
@@ -92,6 +93,13 @@ class SqlBrokerSubscriberConfig(SubscriberUsecaseConfig):
                 stacklevel=4,
             )
 
+        if (
+            self.notifications_max_fetch_interval is not None
+            and self.notifications_max_fetch_interval <= 0
+        ):
+            msg = "notifications_max_fetch_interval must be greater than zero"
+            raise SetupError(msg)
+
         if self.max_not_persisted_factor < self.max_not_processed_factor:
             warnings.warn(
                 "Be aware that max_not_persisted_factor is less than "
@@ -149,10 +157,20 @@ class SqlBrokerSubscriberConfig(SubscriberUsecaseConfig):
                 stacklevel=4,
             )
 
+        notify = self._outer_config.notify
+        listen = notify is not None and notify.listen
+        if listen and self.min_fetch_interval:
+            warnings.warn(
+                "Be aware that nonzero min_fetch_interval delays fetches after full "
+                "fetches and after notifications, trading latency for fewer fetches.",
+                UserWarning,
+                stacklevel=4,
+            )
+
         intervals = [
             name
             for name, value in (
-                ("min_fetch_interval", self.min_fetch_interval),
+                ("min_fetch_interval", None if listen else self.min_fetch_interval),
                 ("min_flush_interval", self.min_flush_interval),
             )
             if value

@@ -5,15 +5,23 @@ queue. Each broker has its own engine and client, but all run in one event loop,
 so their handlers' CPU work shares one core. The client is either a fake one,
 which keeps messages in memory shared by all brokers and sleeps for the configured
 fetch and flush latencies, or the real one, which talks to the database selected
-by --database. Each message's handler burns CPU, then awaits a sleep, then inserts
-rows in one transaction on its broker's engine; each part is sized by a case field.
-A --batch handler burns CPU for each message of its batch, but sleeps and inserts
-once per batch, with a row for each message in every insert.
+by --database. With the real client, a separate process publishes the arrivals,
+so that publishing doesn't slow the subscribers' event loop. The fake client keeps
+its messages in that process, so its arrivals are published in that loop. Each
+message's handler burns CPU, then awaits a sleep, then inserts rows in one
+transaction on its broker's engine; each part is sized by a case field. A --batch
+handler burns CPU for each message of its batch, but sleeps and inserts once per
+batch, with a row for each message in every insert.
+
+With --notify, subscribers also fetch on LISTEN/NOTIFY notifications. The real
+client needs postgres for them, while the fake one notifies every subscriber of
+each publish after --notify-latency.
 
     uv run python benchmarks/subscriber.py
-    uv run python benchmarks/subscriber.py default db-handler-backlog --client real
-    uv run python benchmarks/subscriber.py default --workers 20 --handler-queries 1
-    uv run python benchmarks/subscriber.py default --brokers 3
+    uv run python benchmarks/subscriber.py backlog-default backlog-db-handler --client real
+    uv run python benchmarks/subscriber.py backlog-default --workers 20 --handler-queries 1
+    uv run python benchmarks/subscriber.py backlog-default --brokers 3
+    uv run python benchmarks/subscriber.py arrivals-sparse --notify --notifications-max-fetch-interval 5
     uv run python benchmarks/subscriber.py --key before-change
     uv run python benchmarks/subscriber.py --compare before-change
 
@@ -21,10 +29,13 @@ Every Case field is also an option that overrides it in all selected cases.
 --database is postgres (the default), mysql, or sqlite (a temporary file).
 Postgres and MySQL use the URLs from docker-compose.yaml. --url replaces that URL.
 Arrivals are Poisson, and their rate is scaled by an --arrival-jitter sample
-redrawn every --arrival-jitter-period seconds.
+redrawn every --arrival-jitter-period seconds. They begin --arrivals-delay seconds
+after the brokers start.
 
-Metrics cover all brokers and the middle 80% of completions for a backlog, or of
-the publishing time for arrivals:
+Metrics cover all brokers over a window that starts --backlog-warmup or
+--arrivals-warmup seconds after the brokers start and ends at 90% of the
+completions for a backlog, or of the publishing time for arrivals. Metrics with
+nothing to average in the window are shown as -.
   msg/s                  processed messages per second
   util                   mean share of all workers inside the handler
   fetch/1k, flush/1k     client calls per 1000 processed messages
@@ -45,23 +56,27 @@ by default. The table below the results shows their change from those saved unde
 
 import asyncio
 import collections
+import functools
 import inspect
 import itertools
 import json
 import logging
 import math
+import multiprocessing
 import random
 import statistics
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
-from dataclasses import asdict, dataclass, field, fields, replace
+from dataclasses import Field, asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
 from enum import Enum
+from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import Annotated, Any, NamedTuple
 
 import typer
+from faststream import AckPolicy
 from sqlalchemy import (
     BigInteger,
     Column,
@@ -75,7 +90,36 @@ from sqlalchemy import (
 from sqlalchemy.dialects import mysql
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from faststream_sqlbroker import SqlBroker, SqlBrokerSchemaConfig, SqlBrokerSchemaType
+from faststream_sqlbroker import (
+    SqlBroker,
+    SqlBrokerNotifyConfig,
+    SqlBrokerSchemaConfig,
+    SqlBrokerSchemaType,
+)
+from faststream_sqlbroker.sqlbroker.broker.registrator import (
+    ACK_POLICY_DEFAULT,
+    BATCH_DEFAULT,
+    BATCH_MAX_ACCUMULATION_TIMEOUT_FACTOR_DEFAULT,
+    BATCH_MAX_RECORDS_DEFAULT,
+    DEFAULT_REFILL_THRESHOLD_TO_WORKER_COUNT_FACTOR_DEFAULT,
+    EARLY_CAPACITY_FLUSH_FACTOR_DEFAULT,
+    FETCH_BACKOFF_FACTOR_DEFAULT,
+    FETCH_BACKOFF_SEED_DEFAULT,
+    FETCH_INTERVAL_HEADROOM_FACTOR_DEFAULT,
+    LATENCY_AVERAGING_WINDOW_DEFAULT,
+    MAX_DELIVERIES_DEFAULT,
+    MAX_FLUSHABLE_COUNT_TO_FETCH_SIZE_FACTOR_DEFAULT,
+    MAX_NOT_PERSISTED_FACTOR_DEFAULT,
+    MAX_NOT_PROCESSED_FACTOR_DEFAULT,
+    MIN_EXPECTED_FETCH_SIZE_DEFAULT,
+    MIN_FLUSH_INTERVAL_DEFAULT,
+    MIN_REFILL_TARGET_TO_THRESHOLD_FACTOR_DEFAULT,
+    PUBLICATION_RATE_HALF_LIFE_FACTOR_DEFAULT,
+    PUBLICATION_RATE_STALE_AFTER_FACTOR_DEFAULT,
+    REFILL_THRESHOLD_MARGIN_DEFAULT,
+    RELEASE_STUCK_INTERVAL_DEFAULT,
+    RELEASE_STUCK_TIMEOUT_DEFAULT,
+)
 from faststream_sqlbroker.sqlbroker.message import (
     SqlBrokerInnerMessage,
     SqlBrokerMessageState,
@@ -90,9 +134,12 @@ RESULTS_PATH = (
 )
 
 SCHEMA = SqlBrokerSchemaConfig(
-    message_table_name="benchmark_message", message_archive_table_name=None
+    message_table_name="benchmark_message",
+    message_archive_table_name="benchmark_message_archive",
 )
-MESSAGE_TABLE = define_sqlbroker_schema(config=SCHEMA).tables[SqlBrokerSchemaType.MESSAGE]
+TABLES = define_sqlbroker_schema(config=SCHEMA).tables
+MESSAGE_TABLE = TABLES[SqlBrokerSchemaType.MESSAGE]
+MESSAGE_ARCHIVE_TABLE = TABLES[SqlBrokerSchemaType.MESSAGE_ARCHIVE]
 # SQLite autoincrements only INTEGER primary keys, and MySQL rounds DATETIME to whole
 # seconds, which would hold back messages published less than half a second ago.
 MESSAGE_TABLE.c.id.type = BigInteger().with_variant(Integer, "sqlite")
@@ -141,12 +188,16 @@ class Jitter(str, Enum):
     lognormal  coefficient of variation 0.5, 90% within 0.41-1.95, e.g. database
                latency, skewed toward occasional slow calls
                0.41 0.55 0.65 0.75 0.84 0.95 1.07 1.23 1.46 1.95
+    onoff      0 for 90% of samples and 10 for the rest, e.g. bursts of traffic
+               separated by idle periods
+               0.00 0.00 0.00 0.00 0.00 0.00 0.00 0.00 0.00 10.00
     """
 
     NONE = "none"
     UNIFORM = "uniform"
     EXP = "exp"
     LOGNORMAL = "lognormal"
+    ONOFF = "onoff"
 
 
 @dataclass
@@ -154,35 +205,83 @@ class Case:
     brokers: int = 1
     workers: int = 10
     fetch_size: int = 100
-    max_not_processed_factor: float = 1.5
-    max_not_persisted_factor: float = 2.0
+    max_not_processed_factor: float = MAX_NOT_PROCESSED_FACTOR_DEFAULT
+    max_not_persisted_factor: float = MAX_NOT_PERSISTED_FACTOR_DEFAULT
     min_fetch_interval: float = 0.0
     max_fetch_interval: float = 1.0
-    min_flush_interval: float = 0.0
+    min_flush_interval: float = MIN_FLUSH_INTERVAL_DEFAULT
     max_flush_interval: float = 0.5
-    _early_capacity_flush_factor: float = 0.5
+    _fetch_backoff_seed: float = FETCH_BACKOFF_SEED_DEFAULT
+    _fetch_backoff_factor: float = FETCH_BACKOFF_FACTOR_DEFAULT
+    _publication_rate_stale_after_factor: float = (
+        PUBLICATION_RATE_STALE_AFTER_FACTOR_DEFAULT
+    )
+    _publication_rate_half_life_factor: float = PUBLICATION_RATE_HALF_LIFE_FACTOR_DEFAULT
+    _min_expected_fetch_size: int = MIN_EXPECTED_FETCH_SIZE_DEFAULT
+    _fetch_interval_headroom_factor: float = FETCH_INTERVAL_HEADROOM_FACTOR_DEFAULT
+    _latency_averaging_window: int = LATENCY_AVERAGING_WINDOW_DEFAULT
+    _default_refill_threshold_to_worker_count_factor: float = (
+        DEFAULT_REFILL_THRESHOLD_TO_WORKER_COUNT_FACTOR_DEFAULT
+    )
+    _refill_threshold_margin: int = REFILL_THRESHOLD_MARGIN_DEFAULT
+    _min_refill_target_to_threshold_factor: int = (
+        MIN_REFILL_TARGET_TO_THRESHOLD_FACTOR_DEFAULT
+    )
+    _early_capacity_flush_factor: float = EARLY_CAPACITY_FLUSH_FACTOR_DEFAULT
+    _max_flushable_count_to_fetch_size_factor: float | None = (
+        MAX_FLUSHABLE_COUNT_TO_FETCH_SIZE_FACTOR_DEFAULT
+    )
 
-    batch: bool = False
-    batch_max_records: int | None = None
-    _batch_max_accumulation_timeout_factor: float = 0.0
-    
+    ack_policy: AckPolicy = ACK_POLICY_DEFAULT
+    release_stuck_interval: float = RELEASE_STUCK_INTERVAL_DEFAULT
+    release_stuck_timeout: float = RELEASE_STUCK_TIMEOUT_DEFAULT
+    max_deliveries: int | None = MAX_DELIVERIES_DEFAULT
+    retain_in_archive_on_ack: bool = False
+    retain_in_archive_on_reject: bool = False
+
     handler_cpu: float = 0.0
     handler_sleep: float = 0.005
     handler_queries: int = 0
     handler_jitter: Jitter = Jitter.UNIFORM
+    seed: int = 0
+
+    batch: bool = BATCH_DEFAULT
+    # Batch only.
+    batch_max_records: int | None = BATCH_MAX_RECORDS_DEFAULT
+    _batch_max_accumulation_timeout_factor: float = (
+        BATCH_MAX_ACCUMULATION_TIMEOUT_FACTOR_DEFAULT
+    )
+
+    notify: bool = False
+    # Notify only.
+    notify_publish: bool = True
+    notify_listen: bool = True
+    notifications_max_fetch_interval: float | None = None
 
     # Fake client only.
     fetch_latency: float = 0.005
     flush_latency: float = 0.005
     latency_jitter: Jitter = Jitter.UNIFORM
+    # Fake client with notify only.
+    notify_latency: float = 0.001
 
     # A zero arrival rate drains a backlog of `messages` published before the start.
-    messages: int = 10_000
     arrival_rate: float = 0.0
+    # Backlog only.
+    messages: int = 10_000
+    # Seconds from the start of the brokers to the start of the measurement window.
+    backlog_warmup: float = 1.0
+    # Arrivals only.
+    duration: float = 10.0
     arrival_jitter: Jitter = Jitter.NONE
     arrival_jitter_period: float = 0.5
-    duration: float = 10.0
-    seed: int = 0
+    # Seconds from the start of the brokers to the first arrival. Lets the brokers
+    # settle on the empty queue, as deployed ones would before the arrivals: listeners
+    # healthy, connections open and polling backing off.
+    arrivals_delay: float = 1.0
+    # Seconds from the start of the brokers to the start of the measurement window: at
+    # least arrivals_delay, so that the window holds no time before the arrivals.
+    arrivals_warmup: float = 2.0
 
 
 class ClientKind(str, Enum):
@@ -197,28 +296,31 @@ CASES = {
     "backlog-default": Case(),
     #
     # Fake client calls four times slower raise the refill threshold, so fetches start
-    # earlier: whether the workers stay as busy as in default, and at the cost of how
-    # many more and smaller fetches.
+    # earlier: whether the workers stay as busy as in backlog-default, and at the cost
+    # of how many more and smaller fetches.
     "backlog-slow-db": Case(fetch_latency=0.02, flush_latency=0.02),
     #
-    # 40 workers with 20 ms handlers keep the 2,000 msg/s capacity of default, but the
-    # 40 messages inside handlers take a large share of the 150-message not-processed
-    # cap: whether fetches still keep every worker busy.
+    # 40 workers with 20 ms handlers keep the 2,000 msg/s capacity of backlog-default,
+    # but the 40 messages inside handlers take a large share of the 150-message
+    # not-processed cap: whether fetches still keep every worker busy.
     "backlog-many-workers": Case(workers=40, handler_sleep=0.02),
     #
     # Four brokers of 500 msg/s each drain one queue: how splitting the throughput of
-    # default among subscribers changes their client calls per message and, with the
-    # real client, how much their concurrent fetches contend.
+    # backlog-default among subscribers changes their client calls per message and,
+    # with the real client, how much their concurrent fetches contend.
     "backlog-many-brokers": Case(brokers=4, handler_sleep=0.02),
     #
     # Caps of 125 messages leave room for only 25 beyond a 100-message fetch, so fetches
     # wait on flushes to free the not-persisted cap: whether early capacity flushes keep
     # the workers busy, and how many more flushes that takes.
-    "backlog-tight-capacity": Case(max_not_processed_factor=1.25, max_not_persisted_factor=1.25),
+    "backlog-tight-capacity": Case(
+        max_not_processed_factor=1.25, max_not_persisted_factor=1.25
+    ),
     #
-    # Steady arrivals at 70% of the capacity of default, with exponential handler
-    # durations and lognormal client latencies: the latency from publish to handler
-    # start (wait ms, p99 ms), and the fetches per message it takes to keep it low.
+    # Steady arrivals at 70% of the capacity of backlog-default, with exponential
+    # handler durations and lognormal client latencies: the latency from publish to
+    # handler start (wait ms, p99 ms), and the fetches per message it takes to keep it
+    # low.
     "arrivals": Case(
         arrival_rate=1400, handler_jitter=Jitter.EXP, latency_jitter=Jitter.LOGNORMAL
     ),
@@ -233,26 +335,109 @@ CASES = {
     # strike between latency and fetches per message.
     "arrivals-sparse": Case(arrival_rate=50),
     #
+    # Arrivals at 1,400 msg/s, 70% of the capacity of backlog-default, in one second of
+    # every ten on average and none in the rest, with polling backing off to a fetch
+    # every 5 s while idle: how long the first messages of a burst wait for the poll
+    # that finds them (wait ms, p99 ms), and the fetches per message that idle polling
+    # and its backoff after every burst take (fetch/1k). Arrivals start once polling
+    # has backed off, and seed 0 starts seven bursts in the window, after idle gaps of
+    # 5 to 17 s, the last a second before the window ends. The baseline for
+    # arrivals-idle-bursts-notify.
+    "arrivals-idle-bursts": Case(
+        max_fetch_interval=5,
+        arrival_rate=140,
+        arrival_jitter=Jitter.ONOFF,
+        arrival_jitter_period=1,
+        duration=90,
+        arrivals_delay=6,
+        arrivals_warmup=6,
+    ),
+    #
+    # The same bursts with the subscriber also fetching on notifications and polling
+    # every 5 s while the listener is healthy: whether notifications cut the wait at the
+    # start of a burst to about a fetch, and how the fetches they trigger during bursts
+    # compare with those that idle polling saves without the backoff.
+    "arrivals-idle-bursts-notify": Case(
+        max_fetch_interval=5,
+        arrival_rate=140,
+        arrival_jitter=Jitter.ONOFF,
+        arrival_jitter_period=1,
+        duration=90,
+        arrivals_delay=6,
+        arrivals_warmup=6,
+        notify=True,
+        notifications_max_fetch_interval=5,
+    ),
+    #
+    # The arrivals of the arrivals case split among six brokers of 250 msg/s each, at
+    # 93% of their 1,500 msg/s in all, which fetch on their own schedules: the baseline
+    # for arrivals-many-brokers-notify.
+    "arrivals-many-brokers": Case(
+        brokers=6,
+        handler_sleep=0.04,
+        arrival_rate=1400,
+        handler_jitter=Jitter.EXP,
+        latency_jitter=Jitter.LOGNORMAL,
+    ),
+    #
+    # The same brokers also fetching on notifications, which reach all of them at once:
+    # whether the first to lock takes each publish batch while the others' empty fetches
+    # back off, which shows as larger and fewer fetches (avg fetch, fetch/1k) and
+    # messages waiting for a free worker at the winner (pending, wait ms).
+    "arrivals-many-brokers-notify": Case(
+        brokers=6,
+        handler_sleep=0.04,
+        arrival_rate=1400,
+        handler_jitter=Jitter.EXP,
+        latency_jitter=Jitter.LOGNORMAL,
+        notify=True,
+    ),
+    #
+    # arrivals-many-brokers with its rate redrawn every 0.5 s as in arrivals-bursty: a
+    # third of the periods exceed the brokers' capacity, and the queue they build drains
+    # only in lulls. Messages still queued at the end of the window don't count in
+    # wait ms, which so understates the latency. The baseline for
+    # arrivals-many-brokers-notify-bursty.
+    "arrivals-many-brokers-bursty": Case(
+        brokers=6,
+        handler_sleep=0.04,
+        arrival_rate=1400,
+        handler_jitter=Jitter.EXP,
+        latency_jitter=Jitter.LOGNORMAL,
+        arrival_jitter=Jitter.EXP,
+    ),
+    #
+    # The same bursts with the brokers also fetching on notifications: whether those
+    # that reach all brokers at once keep up with the bursts better than polling.
+    "arrivals-many-brokers-notify-bursty": Case(
+        brokers=6,
+        handler_sleep=0.04,
+        arrival_rate=1400,
+        handler_jitter=Jitter.EXP,
+        latency_jitter=Jitter.LOGNORMAL,
+        notify=True,
+        arrival_jitter=Jitter.EXP,
+    ),
+    #
     # Handlers that return at once leave the broker's own per-message work and its
     # fetch pipeline as the only limits: msg/s is the ceiling of one subscriber.
     "backlog-noop-handler": Case(handler_sleep=0, messages=50_000),
     #
-    # Handlers as long as in default, but each holding the event loop for 0.2 ms, 40%
-    # of the core at 2,000 msg/s: whether the broker's own loops fall behind, which
-    # would show as flow-control metrics departing from default.
+    # Handlers as long as in backlog-default, but each holding the event loop for
+    # 0.2 ms, 40% of the core at 2,000 msg/s: whether the broker's own loops fall
+    # behind, which would show as flow-control metrics departing from backlog-default.
     "backlog-cpu-handler": Case(handler_cpu=0.0002, handler_sleep=0.0048),
     #
     # Handlers that run two inserts in a transaction on the broker's engine instead of
     # sleeping: with the real client, how much their load on the database slows the
     # broker's own calls (fetch ms, flush ms) and so the workers.
-    "backlog-db-handler": Case(handler_sleep=0, handler_queries=2, messages=2_000),
+    "backlog-db-handler": Case(handler_sleep=0, handler_queries=2),
     #
     # The same handlers under bursty arrivals averaging 1,000 msg/s: how that
     # contention shows in the latency.
     "arrivals-db-handler": Case(
         handler_sleep=0,
         handler_queries=2,
-        messages=0,
         arrival_rate=1000,
         arrival_jitter=Jitter.EXP,
     ),
@@ -260,27 +445,30 @@ CASES = {
     # One worker handles batches of up to 100 messages in 20 ms, up to 5,000 msg/s,
     # while its batch takes 100 of the 150-message not-processed cap: how full flow
     # control keeps the batches (avg batch).
-    "batch-backlog": Case(workers=1, batch=True, handler_sleep=0.02),
+    "batch-backlog": Case(workers=1, batch=True, handler_sleep=0.02, messages=30_000),
     #
     # Four workers take turns gathering batches of up to 25 messages, with the same
-    # 5,000 msg/s capacity as batch: how full the batches stay and how busy the
+    # 5,000 msg/s capacity as batch-backlog: how full the batches stay and how busy the
     # workers are compared with one large batch at a time.
     "batch-backlog-workers": Case(
-        workers=4, batch=True, batch_max_records=25, handler_sleep=0.02
+        workers=4,
+        batch=True,
+        batch_max_records=25,
+        handler_sleep=0.02,
+        messages=30_000,
     ),
     #
-    # db-handler-arrivals with one transaction per batch rather than per message: how
+    # arrivals-db-handler with one transaction per batch rather than per message: how
     # much batching cuts the latency and the workers' time inside handlers.
     "batch-arrivals-db-handler": Case(
         handler_sleep=0,
         handler_queries=2,
-        messages=0,
         arrival_rate=1000,
         arrival_jitter=Jitter.EXP,
         batch=True,
         max_not_processed_factor=10,
         max_not_persisted_factor=10,
-        batch_max_records=10
+        batch_max_records=10,
     ),
 }
 
@@ -296,6 +484,7 @@ def jitter(kind: Jitter, seed: str) -> Callable[[], float]:
         Jitter.LOGNORMAL: lambda: source.lognormvariate(
             -(lognormal_sigma**2) / 2, lognormal_sigma
         ),
+        Jitter.ONOFF: lambda: 10.0 if source.random() < 0.1 else 0.0,
     }[kind]
 
 
@@ -305,9 +494,38 @@ def spin(seconds: float) -> None:
         pass
 
 
-class FakeClient:
+class FakeListener:
+    """Takes the place of every broker's listener, all subscribed to the same queue."""
+
     def __init__(self, case: Case) -> None:
         self._case = case
+        self._jitter = jitter(case.latency_jitter, f"{case.seed}:listener")
+        self._subscribers: list[Any] = []
+
+    def subscribe(self, subscriber: Any, channels: Iterable[str]) -> None:
+        self._subscribers.append(subscriber)
+        subscriber._on_listener_health(healthy=True)
+
+    def unsubscribe(self, subscriber: Any) -> None:
+        self._subscribers.remove(subscriber)
+
+    async def stop(self) -> None:
+        pass
+
+    def notify(self, message_count: int) -> None:
+        asyncio.get_running_loop().call_later(
+            self._case.notify_latency * self._jitter(), self._dispatch, message_count
+        )
+
+    def _dispatch(self, message_count: int) -> None:
+        for subscriber in self._subscribers:
+            subscriber._on_notification(message_count, None)
+
+
+class FakeClient:
+    def __init__(self, case: Case, listener: FakeListener | None) -> None:
+        self._case = case
+        self._listener = listener
         self._jitter = jitter(case.latency_jitter, f"{case.seed}:client")
         self._ids = itertools.count()
         self._backlog: collections.deque[tuple[bytes, str, dict[str, str]]] = (
@@ -315,11 +533,13 @@ class FakeClient:
         )
 
     async def enqueue_batch(
-        self, items: Iterable[tuple[bytes, str, dict[str, str], Any]], **kwargs: Any
+        self, items: Sequence[tuple[bytes, str, dict[str, str], Any]], **kwargs: Any
     ) -> None:
         self._backlog.extend(
             (payload, queue, headers) for payload, queue, headers, _ in items
         )
+        if self._listener is not None and self._case.notify_publish:
+            self._listener.notify(len(items))
 
     async def fetch(
         self, queues: list[str], *, limit: int
@@ -384,6 +604,78 @@ class Recording:
     fetches: list[Call] = field(default_factory=list)
     flushes: list[Call] = field(default_factory=list)
     handler_calls: list[Call] = field(default_factory=list)
+
+
+def metric(column: str, **options: Any) -> Any:
+    """Returns a Metrics field printed and saved under the column name."""
+    return field(metadata={"column": column}, **options)
+
+
+@dataclass
+class Metrics:
+    """A case's metrics over the window, which starts `backlog_warmup` or
+    `arrivals_warmup` seconds after the brokers start and ends at 90% of the
+    completions for a backlog, or of the publishing time for arrivals.
+
+    Messages are those of all brokers. A count of messages or handler calls in some
+    state is averaged over the window's time: each adds the share of the window it
+    spends in the state, so one that never leaves the state counts until the end.
+    """
+
+    # Messages whose handler finished in the window, per second of the window.
+    messages_per_second: float = metric("msg/s")
+
+    # Handler calls in progress, averaged over time and divided by the workers of all
+    # brokers. A batch handler call takes one worker.
+    utilization: float = metric("util")
+
+    # Fetches started in the window, empty ones included, per 1,000 messages counted
+    # in messages_per_second.
+    fetches_per_thousand: float = metric("fetch/1k")
+
+    # Mean messages per fetch started in the window, empty ones excluded.
+    mean_fetch_size: float = metric("avg fetch")
+
+    # Mean duration of fetches started in the window, empty ones included. Each is timed
+    # around the client call, so it includes any wait for the event loop to resume it.
+    mean_fetch_ms: float = metric("fetch ms")
+
+    # Client calls with messages started in the window, per 1,000 messages counted in
+    # messages_per_second. A flush makes a retry call and an archive call, so one with
+    # messages for both counts twice.
+    flushes_per_thousand: float = metric("flush/1k")
+
+    # Mean messages retried or deleted per client call counted in flushes_per_thousand.
+    mean_flush_size: float = metric("avg flush")
+
+    # Mean duration of the client calls counted in flushes_per_thousand, timed like
+    # fetches.
+    mean_flush_ms: float = metric("flush ms")
+
+    # Messages from the end of their fetch to the start of their handler, averaged over
+    # time and divided by the number of brokers: the average broker's, however unevenly
+    # the brokers share them.
+    pending: float = metric("pending")
+
+    # Messages from the end of their fetch to the end of the client call that retried
+    # or deleted them, averaged over time and divided by the number of brokers.
+    unpersisted: float = metric("unpersisted")
+
+    # Mean messages per handler call started in the window. Batch cases only.
+    mean_batch_size: float = metric("avg batch", default=math.nan)
+
+    # Mean time from the start of the publish call that sent a message to the start of
+    # its handler, over messages whose handler started in the window. It includes the
+    # publish call itself. Arrival cases only.
+    mean_wait_ms: float = metric("wait ms", default=math.nan)
+
+    # 99th percentile of the times averaged in mean_wait_ms.
+    p99_wait_ms: float = metric("p99 ms", default=math.nan)
+
+    def columns(self) -> dict[str, float]:
+        return {
+            field.metadata["column"]: getattr(self, field.name) for field in fields(self)
+        }
 
 
 class RecordingClient:
@@ -473,7 +765,7 @@ class Workload:
                 self.all_finished.set()
 
 
-async def run_case(case: Case, client_kind: ClientKind, url: str) -> dict[str, float]:
+async def run_case(case: Case, client_kind: ClientKind, url: str) -> Metrics:
     # Handlers that query must not starve their broker's own calls of connections.
     engines = [
         create_async_engine(url, pool_size=case.workers + 5) for _ in range(case.brokers)
@@ -481,40 +773,80 @@ async def run_case(case: Case, client_kind: ClientKind, url: str) -> dict[str, f
     async with engines[0].begin() as connection:
         await connection.run_sync(MESSAGE_TABLE.metadata.create_all)
         await connection.execute(delete(MESSAGE_TABLE))
+        await connection.execute(delete(MESSAGE_ARCHIVE_TABLE))
         await connection.execute(delete(WORK_TABLE))
 
     recording = Recording()
-    fake_client = FakeClient(case)
+    notify = (
+        SqlBrokerNotifyConfig(publish=case.notify_publish, listen=case.notify_listen)
+        if case.notify
+        else None
+    )
+    fake_listener = FakeListener(case) if case.notify and case.notify_listen else None
+    fake_client = FakeClient(case, fake_listener)
     workload = Workload(case, recording)
 
     async def create_broker(engine: AsyncEngine) -> SqlBroker:
         broker = SqlBroker(
-            engine=engine, schema=SCHEMA, validate_schema_on_start=False, logger=LOGGER
+            engine=engine,
+            schema=SCHEMA,
+            validate_schema_on_start=False,
+            notify=notify if client_kind is ClientKind.REAL else None,
+            logger=LOGGER,
         )
         await broker.connect()
         config = broker.config.broker_config
-        config.client = RecordingClient(
-            config.client if client_kind is ClientKind.REAL else fake_client, recording
-        )
+        if client_kind is ClientKind.REAL:
+            client = config.client
+        else:
+            client = fake_client
+            # Set after connecting, which would create a real listener and require
+            # PostgreSQL for it.
+            config.notify, config.listener = notify, fake_listener
+        config.client = RecordingClient(client, recording)
 
         subscriber = broker.subscriber(
             queues=[QUEUE],
             max_workers=case.workers,
+            ack_policy=case.ack_policy,
             fetch_size=case.fetch_size,
+            max_fetch_interval=case.max_fetch_interval,
+            min_fetch_interval=case.min_fetch_interval,
+            notifications_max_fetch_interval=case.notifications_max_fetch_interval,
             max_not_processed_factor=case.max_not_processed_factor,
             max_not_persisted_factor=case.max_not_persisted_factor,
-            min_fetch_interval=case.min_fetch_interval,
-            max_fetch_interval=case.max_fetch_interval,
-            min_flush_interval=case.min_flush_interval,
             max_flush_interval=case.max_flush_interval,
+            min_flush_interval=case.min_flush_interval,
+            release_stuck_interval=case.release_stuck_interval,
+            release_stuck_timeout=case.release_stuck_timeout,
+            max_deliveries=case.max_deliveries,
             batch=case.batch,
             batch_max_records=case.batch_max_records,
+            retain_in_archive_on_ack=case.retain_in_archive_on_ack,
+            retain_in_archive_on_reject=case.retain_in_archive_on_reject,
+            _fetch_backoff_seed=case._fetch_backoff_seed,
+            _fetch_backoff_factor=case._fetch_backoff_factor,
+            _publication_rate_stale_after_factor=(
+                case._publication_rate_stale_after_factor
+            ),
+            _publication_rate_half_life_factor=case._publication_rate_half_life_factor,
+            _min_expected_fetch_size=case._min_expected_fetch_size,
+            _fetch_interval_headroom_factor=case._fetch_interval_headroom_factor,
+            _latency_averaging_window=case._latency_averaging_window,
+            _default_refill_threshold_to_worker_count_factor=(
+                case._default_refill_threshold_to_worker_count_factor
+            ),
+            _refill_threshold_margin=case._refill_threshold_margin,
+            _min_refill_target_to_threshold_factor=(
+                case._min_refill_target_to_threshold_factor
+            ),
             _early_capacity_flush_factor=case._early_capacity_flush_factor,
+            _max_flushable_count_to_fetch_size_factor=(
+                case._max_flushable_count_to_fetch_size_factor
+            ),
             _batch_max_accumulation_timeout_factor=(
                 case._batch_max_accumulation_timeout_factor
             ),
-            retain_in_archive_on_ack=False,
-            retain_in_archive_on_reject=False,
         )
 
         # Injecting the message as a parameter would resolve it in a worker thread.
@@ -540,24 +872,87 @@ async def run_case(case: Case, client_kind: ClientKind, url: str) -> dict[str, f
     # Every broker's client reaches the same database or fake backlog.
     publisher = brokers[0]
     if case.arrival_rate:
+        publish: Callable[..., Awaitable[None]] = (
+            await start_publisher_process(case, url)
+            if client_kind is ClientKind.REAL
+            else functools.partial(publish_arrivals, publisher, case)
+        )
         await asyncio.gather(*(broker.start() for broker in brokers))
         started_at = time.perf_counter()
-        await publish_arrivals(publisher, case, until=started_at + case.duration)
-        window = started_at + 0.1 * case.duration, started_at + 0.9 * case.duration
+        await asyncio.sleep(case.arrivals_delay)
+        publishing_at = time.perf_counter()
+        await publish(until=publishing_at + case.duration)
+        window = started_at + case.arrivals_warmup, publishing_at + 0.9 * case.duration
     else:
         published_at = time.perf_counter()
         for offset in range(0, case.messages, PUBLISH_CHUNK_SIZE):
             chunk_size = min(PUBLISH_CHUNK_SIZE, case.messages - offset)
             await publisher.publish_batch(*[published_at] * chunk_size, queue=QUEUE)
         await asyncio.gather(*(broker.start() for broker in brokers))
+        started_at = time.perf_counter()
         await workload.all_finished.wait()
         finished_at = workload.finished_at
         window = (
-            finished_at[len(finished_at) // 10],
+            started_at + case.backlog_warmup,
             finished_at[len(finished_at) * 9 // 10],
         )
     await asyncio.gather(*(broker.stop() for broker in brokers))
     return summarize(case, recording, *window)
+
+
+async def start_publisher_process(case: Case, url: str) -> Callable[..., Awaitable[None]]:
+    """Starts a process for publish_arrivals and returns a function that runs it there.
+
+    Returns once the process has connected, which takes a second or two, so that
+    subscribers started after that don't back off on the empty queue meanwhile.
+    perf_counter is a system-wide monotonic clock, so the process's publish times
+    compare with the subscribers'.
+    """
+    context = multiprocessing.get_context("spawn")
+    connection, child_connection = context.Pipe()
+    process = context.Process(
+        target=run_publisher_process, args=(case, url, child_connection), daemon=True
+    )
+    process.start()
+    # Leaves the child's end as the only one, so recv raises EOFError if it exits.
+    child_connection.close()
+    await asyncio.to_thread(connection.recv)
+
+    async def publish(*, until: float) -> None:
+        connection.send(until)
+        await asyncio.to_thread(process.join)
+        if process.exitcode:
+            message = f"the publisher process exited with code {process.exitcode}"
+            raise RuntimeError(message)
+
+    return publish
+
+
+def run_publisher_process(case: Case, url: str, connection: Connection) -> None:
+    logging.basicConfig(level=logging.WARNING)
+    asyncio.run(publish_arrivals_when_asked(case, url, connection))
+
+
+async def publish_arrivals_when_asked(
+    case: Case, url: str, connection: Connection
+) -> None:
+    broker = SqlBroker(
+        engine=create_async_engine(url),
+        schema=SCHEMA,
+        validate_schema_on_start=False,
+        notify=(
+            SqlBrokerNotifyConfig(publish=case.notify_publish, listen=False)
+            if case.notify
+            else None
+        ),
+        logger=LOGGER,
+    )
+    async with broker:
+        # Opens the connection that the publishes will use.
+        await broker.ping(timeout=None)
+        connection.send(None)
+        until = await asyncio.to_thread(connection.recv)
+        await publish_arrivals(broker, case, until=until)
 
 
 async def publish_arrivals(broker: SqlBroker, case: Case, until: float) -> None:
@@ -595,9 +990,22 @@ def arrival_times(case: Case, start: float) -> Iterator[float]:
         yield moment
 
 
-def summarize(
-    case: Case, recording: Recording, start: float, end: float
-) -> dict[str, float]:
+def mean(values: Iterable[float]) -> float:
+    """Returns the mean of the values, or NaN if there are none."""
+    values = list(values)
+    return statistics.fmean(values) if values else math.nan
+
+
+def summarize(case: Case, recording: Recording, start: float, end: float) -> Metrics:
+    # Arrival windows are checked before running, while a backlog's end is known only
+    # after it.
+    if start >= end:
+        message = (
+            f"the measurement window would start {start - end:.2f} s after 90% of the "
+            "messages finished: lower --backlog-warmup or raise --messages"
+        )
+        raise ValueError(message)
+
     def in_window(moment: float) -> bool:
         return start <= moment < end
 
@@ -610,30 +1018,29 @@ def summarize(
     fetches = [call for call in recording.fetches if in_window(call.started_at)]
     flushes = [call for call in recording.flushes if in_window(call.started_at)]
     handler_calls = recording.handler_calls
-    metrics = {
-        "msg/s": processed / (end - start),
-        "util": mean_count(
+
+    def per_thousand(calls: list[Call]) -> float:
+        return 1000 * len(calls) / processed if processed else math.nan
+
+    metrics = Metrics(
+        messages_per_second=processed / (end - start),
+        utilization=mean_count(
             (call.started_at, call.started_at + call.latency) for call in handler_calls
         )
         / (case.brokers * case.workers),
-        "fetch/1k": 1000 * len(fetches) / processed,
-        "avg fetch": statistics.fmean(call.size for call in fetches if call.size),
-        "fetch ms": 1000 * statistics.fmean(call.latency for call in fetches),
-        "flush/1k": 1000 * len(flushes) / processed,
-        "avg flush": statistics.fmean(call.size for call in flushes),
-        "flush ms": 1000 * statistics.fmean(call.latency for call in flushes),
-        "pending": mean_count((trace.fetched_at, trace.started_at) for trace in traces)
+        fetches_per_thousand=per_thousand(fetches),
+        mean_fetch_size=mean(call.size for call in fetches if call.size),
+        mean_fetch_ms=1000 * mean(call.latency for call in fetches),
+        flushes_per_thousand=per_thousand(flushes),
+        mean_flush_size=mean(call.size for call in flushes),
+        mean_flush_ms=1000 * mean(call.latency for call in flushes),
+        pending=mean_count((trace.fetched_at, trace.started_at) for trace in traces)
         / case.brokers,
-        "unpersisted": mean_count(
-            (trace.fetched_at, trace.persisted_at) for trace in traces
-        )
+        unpersisted=mean_count((trace.fetched_at, trace.persisted_at) for trace in traces)
         / case.brokers,
-        "avg batch": math.nan,
-        "wait ms": math.nan,
-        "p99 ms": math.nan,
-    }
+    )
     if case.batch:
-        metrics["avg batch"] = statistics.fmean(
+        metrics.mean_batch_size = mean(
             call.size for call in handler_calls if in_window(call.started_at)
         )
     if case.arrival_rate:
@@ -642,8 +1049,10 @@ def summarize(
             for trace in traces
             if in_window(trace.started_at)
         ]
-        metrics["wait ms"] = 1000 * statistics.fmean(waits)
-        metrics["p99 ms"] = 1000 * statistics.quantiles(waits, n=100)[-1]
+        metrics.mean_wait_ms = 1000 * mean(waits)
+        # Percentiles take at least two samples.
+        if len(waits) > 1:
+            metrics.p99_wait_ms = 1000 * statistics.quantiles(waits, n=100)[-1]
     return metrics
 
 
@@ -725,7 +1134,7 @@ async def run_cases(
     all_metrics: dict[str, dict[str, float]] = {}
     baselines: dict[str, dict[str, Any] | None] = {}
     for index, (name, case) in enumerate(cases.items()):
-        metrics = await run_case(case, client_kind, url)
+        metrics = (await run_case(case, client_kind, url)).columns()
         if index == 0:
             print(format_row("case", {column: column for column in metrics}, label_width))
         cells = {
@@ -798,6 +1207,17 @@ def main(
     selected_cases = {
         name.value: replace(CASES[name.value], **overrides) for name in cases or CaseName
     }
+    for name, case in selected_cases.items():
+        publishing_end = case.arrivals_delay + 0.9 * case.duration
+        if case.arrival_rate and not (
+            case.arrivals_delay <= case.arrivals_warmup < publishing_end
+        ):
+            message = (
+                f"{name} would start measuring at {case.arrivals_warmup} s, outside "
+                f"its arrivals from {case.arrivals_delay} s to 90% of the duration at "
+                f"{publishing_end:g} s"
+            )
+            raise typer.BadParameter(message, param_hint="--arrivals-warmup")
     store = Results(
         results,
         key=key or time.strftime("%y%m%d-%H%M%S"),
@@ -820,6 +1240,12 @@ def main(
         asyncio.run(run_cases(selected_cases, client, url, store, compare))
 
 
+def option_declaration(case_field: Field[Any]) -> str:
+    name = case_field.name.strip("_").replace("_", "-")
+    # A flag alone could only override its field with True.
+    return f"--{name}/--no-{name}" if case_field.type is bool else f"--{name}"
+
+
 # Typer reads options from the signature, so this turns every Case field into one.
 main.__signature__ = inspect.signature(main).replace(
     parameters=[
@@ -832,8 +1258,7 @@ main.__signature__ = inspect.signature(main).replace(
                 annotation=Annotated[
                     field.type | None,
                     typer.Option(
-                        f"--{field.name.strip('_').replace('_', '-')}",
-                        rich_help_panel="Case overrides",
+                        option_declaration(field), rich_help_panel="Case overrides"
                     ),
                 ],
             )

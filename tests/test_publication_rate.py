@@ -16,18 +16,37 @@ def test_initial_backlog_is_excluded() -> None:
 
 
 @pytest.mark.parametrize("half_life", (0.25, 1, 4))
-def test_empty_fetches_halve_rate_each_half_life(half_life: float) -> None:
+def test_empty_fetches_halve_established_rate_each_half_life(half_life: float) -> None:
     estimator = SqlBrokerSubscriber.PublicationRateEstimator(
         stale_after=20, half_life=half_life
     )
+    estimator.log_fetch(received_count=0, requested_count=100, completed_at=0)
+    for half_life_count in range(1, 31):
+        estimator.log_fetch(
+            received_count=int(8 * half_life),
+            requested_count=100,
+            completed_at=half_life_count * half_life,
+        )
+    established_at = 30 * half_life
+
+    estimator.log_fetch(
+        received_count=0, requested_count=100, completed_at=established_at + half_life
+    )
+    assert estimator.estimate(now=established_at + half_life) == pytest.approx(4)
+
+    estimator.log_fetch(
+        received_count=0, requested_count=100, completed_at=established_at + 2 * half_life
+    )
+    assert estimator.estimate(now=established_at + 2 * half_life) == pytest.approx(2)
+
+
+def test_short_empty_first_observation_counts_in_proportion_to_its_duration() -> None:
+    estimator = SqlBrokerSubscriber.PublicationRateEstimator(stale_after=4, half_life=1)
     estimator.log_fetch(received_count=0, requested_count=10, completed_at=0)
-    estimator.log_fetch(received_count=8, requested_count=10, completed_at=1)
+    estimator.log_fetch(received_count=0, requested_count=10, completed_at=0.01)
+    estimator.log_fetch(received_count=8, requested_count=10, completed_at=0.11)
 
-    estimator.log_fetch(received_count=0, requested_count=10, completed_at=1 + half_life)
-    assert estimator.estimate(now=1 + half_life) == pytest.approx(4)
-
-    estimator.log_fetch(received_count=0, requested_count=10, completed_at=1 + 2 * half_life)
-    assert estimator.estimate(now=1 + 2 * half_life) == pytest.approx(2)
+    assert estimator.estimate(now=0.11) == pytest.approx(8 / 0.11, rel=0.01)
 
 
 @pytest.mark.parametrize("intervals", ((8,), (2, 2, 4), (1,) * 8))
@@ -36,27 +55,29 @@ def test_response_to_rate_change_is_independent_of_poll_frequency(
 ) -> None:
     estimator = SqlBrokerSubscriber.PublicationRateEstimator(stale_after=20, half_life=4)
     estimator.log_fetch(received_count=0, requested_count=1000, completed_at=0)
-    estimator.log_fetch(received_count=16, requested_count=1000, completed_at=1)
+    estimator.log_fetch(received_count=128, requested_count=1000, completed_at=8)
 
-    completed_at = 1
+    completed_at = 8
     for elapsed in intervals:
         completed_at += elapsed
-        estimator.log_fetch(received_count=24 * elapsed, requested_count=1000, completed_at=completed_at)
+        estimator.log_fetch(
+            received_count=24 * elapsed, requested_count=1000, completed_at=completed_at
+        )
 
-    assert estimator.estimate(now=9) == pytest.approx(22)
+    assert estimator.estimate(now=16) == pytest.approx(22.4)
 
 
 def test_full_fetches_are_accumulated_until_backlog_is_drained() -> None:
     estimator = SqlBrokerSubscriber.PublicationRateEstimator(stale_after=20, half_life=4)
-    estimator.log_fetch(received_count=0, requested_count=10, completed_at=0)
-    estimator.log_fetch(received_count=4, requested_count=10, completed_at=1)
+    estimator.log_fetch(received_count=0, requested_count=20, completed_at=0)
+    estimator.log_fetch(received_count=16, requested_count=20, completed_at=4)
 
-    estimator.log_fetch(received_count=10, requested_count=10, completed_at=2)
-    estimator.log_fetch(received_count=10, requested_count=10, completed_at=3)
-    assert estimator.estimate(now=3) == pytest.approx(4)
+    estimator.log_fetch(received_count=20, requested_count=20, completed_at=5)
+    estimator.log_fetch(received_count=20, requested_count=20, completed_at=6)
+    assert estimator.estimate(now=6) == pytest.approx(4)
 
-    estimator.log_fetch(received_count=4, requested_count=10, completed_at=5)
-    assert estimator.estimate(now=5) == pytest.approx(5)
+    estimator.log_fetch(received_count=12, requested_count=20, completed_at=8)
+    assert estimator.estimate(now=8) == pytest.approx(10)
 
 
 def test_estimate_does_not_treat_missing_observations_as_empty_fetches() -> None:
@@ -106,5 +127,5 @@ def test_fetch_schedule_uses_smoothed_publication_rate() -> None:
     schedule.log_fetch(received_count=10, requested_count=100, completed_at=1)
     assert schedule.next_fetch_at == pytest.approx(1.1)
 
-    schedule.log_fetch(received_count=30, requested_count=100, completed_at=2)
+    schedule.log_fetch(received_count=25, requested_count=100, completed_at=2)
     assert schedule.next_fetch_at == pytest.approx(2.05)

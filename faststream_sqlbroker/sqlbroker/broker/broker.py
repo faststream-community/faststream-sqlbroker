@@ -17,6 +17,7 @@ from faststream_sqlbroker.sqlbroker.broker.logging import make_sqlbroker_logger_
 from faststream_sqlbroker.sqlbroker.broker.registrator import SqlBrokerRegistrator
 from faststream_sqlbroker.sqlbroker.configs.broker import SqlBrokerConfig
 from faststream_sqlbroker.sqlbroker.message import SqlBrokerInnerMessage
+from faststream_sqlbroker.sqlbroker.notify import SqlBrokerNotifyConfig
 from faststream_sqlbroker.sqlbroker.publisher.producer import SqlBrokerProducer
 from faststream_sqlbroker.sqlbroker.response import SqlBrokerPublishCommand
 from faststream_sqlbroker.sqlbroker.schema import SqlBrokerSchemaConfig
@@ -53,6 +54,7 @@ class SqlBroker(
         engine: AsyncEngine,
         schema: SqlBrokerSchemaConfig | None = None,
         validate_schema_on_start: bool = True,
+        notify: SqlBrokerNotifyConfig | None = None,
         state_metrics_config: "SqlBrokerStateMetricsConfig | None" = None,
         # broker base args
         graceful_timeout: float | None = 15.0,
@@ -81,6 +83,7 @@ class SqlBroker(
             producer=None,  # type: ignore[arg-type]
             validate_schema_on_start=validate_schema_on_start,
             schema=schema or SqlBrokerSchemaConfig(),
+            notify=notify,
             # both args,
             broker_decoder=decoder,
             broker_parser=parser,
@@ -157,8 +160,16 @@ class SqlBroker(
         if self._state_metrics_sampler is not None:
             await self._state_metrics_sampler.stop()
         await super().stop(exc_type, exc_val, exc_tb)
+        if self.config.broker_config.listener is not None:
+            await self.config.broker_config.listener.stop()
         if self.config.broker_config.engine:
             await self.config.broker_config.engine.dispose(close=True)
+
+    @property
+    def listener_healthy(self) -> bool:
+        """Whether the LISTEN connection is listening on all running subscribers' queues."""
+        listener = self.config.broker_config.listener
+        return listener is not None and listener.healthy
 
     @override
     async def publish(

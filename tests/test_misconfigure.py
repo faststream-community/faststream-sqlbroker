@@ -7,7 +7,7 @@ from faststream import AckPolicy
 from faststream.exceptions import SetupError
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from faststream_sqlbroker.sqlbroker import SqlBroker
+from faststream_sqlbroker.sqlbroker import SqlBroker, SqlBrokerNotifyConfig
 from faststream_sqlbroker.sqlbroker.broker.router import SqlBrokerRoute, SqlBrokerRouter
 from faststream_sqlbroker.sqlbroker.retry import ConstantRetryStrategy, NoRetryStrategy
 from faststream_sqlbroker.sqlbroker.schema import (
@@ -48,6 +48,7 @@ async def test_subscriber_defaults(broker: SqlBroker) -> None:
     assert subscriber.config.max_not_processed_factor == 1.5
     assert subscriber.config.max_not_persisted_factor == 2.0
     assert subscriber.config.min_fetch_interval is None
+    assert subscriber.config.notifications_max_fetch_interval is None
     assert subscriber.config._fetch_backoff_seed == 0.01
     assert subscriber.config._fetch_backoff_factor == 2
     assert subscriber.config._publication_rate_stale_after_factor == 4
@@ -455,3 +456,65 @@ async def test_warn_nonzero_min_intervals(
             max_flush_interval=0.1,
             min_flush_interval=min_flush_interval,
         )
+
+
+@pytest.mark.asyncio()
+async def test_fail_when_notify_without_postgresql() -> None:
+    broker = SqlBroker(
+        engine=create_async_engine("sqlite+aiosqlite:///:memory:"),
+        notify=SqlBrokerNotifyConfig(),
+    )
+
+    with pytest.raises(SetupError, match="only supported for PostgreSQL"):
+        await broker.connect()
+
+
+@pytest.mark.asyncio()
+async def test_fail_when_listening_without_asyncpg() -> None:
+    broker = SqlBroker(
+        engine=create_async_engine("postgresql+asyncpg://user@localhost/database"),
+        validate_schema_on_start=False,
+        notify=SqlBrokerNotifyConfig(listen_dsn="sqlite+aiosqlite:///:memory:"),
+    )
+
+    with pytest.raises(SetupError, match="asyncpg"):
+        await broker.connect()
+
+
+@pytest.mark.asyncio()
+async def test_fail_when_notifications_max_fetch_interval_is_not_positive(
+    broker: SqlBroker,
+) -> None:
+    with pytest.raises(SetupError, match="notifications_max_fetch_interval"):
+        broker.subscriber(
+            queues=["test"],
+            max_fetch_interval=1.0,
+            notifications_max_fetch_interval=0,
+            fetch_size=10,
+            max_flush_interval=0.1,
+        )
+
+
+@pytest.mark.asyncio()
+async def test_warn_nonzero_min_fetch_interval_when_listening() -> None:
+    broker = SqlBroker(
+        engine=create_async_engine("sqlite+aiosqlite:///:memory:"),
+        notify=SqlBrokerNotifyConfig(),
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        broker.subscriber(
+            queues=["test"],
+            max_fetch_interval=1.0,
+            min_fetch_interval=0.1,
+            fetch_size=10,
+            max_flush_interval=0.1,
+        )
+
+    assert [str(warning.message) for warning in caught] == [
+        (
+            "Be aware that nonzero min_fetch_interval delays fetches after full "
+            "fetches and after notifications, trading latency for fewer fetches."
+        )
+    ]

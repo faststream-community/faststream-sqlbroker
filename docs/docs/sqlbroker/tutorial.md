@@ -58,6 +58,7 @@ The `COMPETING_CONSUMERS` variant (version `1`) uses up to two tables — `messa
 - **`schema.variant`** (default: `COMPETING_CONSUMERS`) — Schema variant to use.
 - **`schema.version`** (default: `V1`) — Variant-specific schema version enum. For `COMPETING_CONSUMERS`, use `SqlBrokerCompetingConsumersSchemaVersion`.
 - **`validate_schema_on_start`** (default: `True`) — Validates that the configured tables exist and conform to the expected schema.
+- **`notify`** (default: `None`) — `SqlBrokerNotifyConfig` that enables PostgreSQL [LISTEN/NOTIFY](#listennotify){.internal-link}.
 - **`graceful_timeout`** (default: `15.0`) — Seconds to wait for in-flight messages to finish processing during shutdown.
 
 ## Publishing
@@ -109,8 +110,9 @@ The broker's and publisher's `.publish_batch()` methods insert all messages in a
 - **`retry_strategy`** (default: `NoRetryStrategy()`) — Called to determine if and how soon a [Nacked](#nack){.internal-link} message is retried.
 - **`ack_policy`** (default: `REJECT_ON_ERROR`) — [`AckPolicy`](#automatic-via-ackpolicy){.internal-link} that controls acknowledgement behavior.
 - **`fetch_size`** — Maximum number of messages to fetch in a single batch. A fetch's actual limit might be lower if either the acquired-but-not-yet-processed or acquired-but-not-yet-persisted set has less free capacity.
-- **`max_fetch_interval`** — Maximum interval between consecutive fetches.
-- **`min_fetch_interval`** (default: `None`) — Minimum interval between consecutive fetches. `None` imposes no minimum. If the last fetch was full (returned as many messages as the fetch's limit), the next fetch happens after both (i) minimum fetch interval has passed, and (ii) capacity equal to the fetch batch size has freed up in both the acquired-but-not-yet-processed and acquired-but-not-yet-persisted sets. A nonzero value might degrade performance and emits a warning.
+- **`max_fetch_interval`** — Maximum interval between consecutive fetches. With `notifications_max_fetch_interval` set and the [LISTEN/NOTIFY](#listennotify){.internal-link} listener healthy, it only bounds how long notified messages wait.
+- **`min_fetch_interval`** (default: `None`) — Minimum interval between consecutive fetches. `None` imposes no minimum. If the last fetch was full (returned as many messages as the fetch's limit), the next fetch happens after both (i) minimum fetch interval has passed, and (ii) capacity equal to the fetch batch size has freed up in both the acquired-but-not-yet-processed and acquired-but-not-yet-persisted sets. A nonzero value might degrade performance and emits a warning. With LISTEN/NOTIFY, a fetch triggered by a notification also happens no sooner than this interval after the previous fetch, so a nonzero value debounces notifications.
+- **`notifications_max_fetch_interval`** (default: `None`) — Interval between polls while the [LISTEN/NOTIFY](#listennotify){.internal-link} listener is healthy, in place of the empty-fetch backoff and the publication-rate estimate. These polls only catch messages whose notifications were lost or never sent. `None` polls as without LISTEN/NOTIFY.
 - **`max_not_processed_factor`** (default: `1.5`) — Multiplier for `fetch_size` to cap the size of the set of acquired-but-not-yet-processed messages.
 - **`max_not_persisted_factor`** (default: `2.0`) — Multiplier for `fetch_size` to cap the size of the set of acquired messages whose state has not yet been persisted to the database. Since this set always contains the acquired-but-not-yet-processed one, setting it below `max_not_processed_factor` makes the latter have no effect and emits a warning.
 - **`max_flush_interval`** — Maximum interval between flushes of processed message state to the database.
@@ -120,11 +122,11 @@ The broker's and publisher's `.publish_batch()` methods insert all messages in a
 - **`max_deliveries`** (default: `None`) — Maximum number of deliveries allowed for a message for [poison message protection](../sqlbroker/design.md#poison-message-protection){.internal-link}. If set, messages that have reached this limit are [Rejected](#reject){.internal-link} without processing. Note that this might violate at-least-once processing semantics.
 - **`retain_in_archive_on_ack`** (default: `True`) — [Acked](#ack){.internal-link} messages, in addition to being removed from the primary table, are also persisted in the archive table. Requires the broker to define an archive table (`message_archive_table_name`).
 - **`retain_in_archive_on_reject`** (default: `True`) — [Rejected](#reject){.internal-link} messages, in addition to being removed from the primary table, are also persisted in the archive table, where they serve as a [dead-letter queue](../sqlbroker/design.md#dead-letter-queue){.internal-link}. Requires the broker to define an archive table (`message_archive_table_name`).
-- **`_fetch_backoff_seed`** (default: `0.01`) — Initial interval after a fetch that returns no messages. Later empty fetches wait longer, up to `max_fetch_interval`.
-- **`_fetch_backoff_factor`** (default: `2`) — Multiplier applied to the interval after each fetch that returns no messages, up to `max_fetch_interval`.
+- **`_fetch_backoff_seed`** (default: `0.01`) — Initial interval after a fetch that returns no messages. Later empty fetches wait longer, up to `max_fetch_interval`. With LISTEN/NOTIFY, also the initial delay before reacting to notifications once a fetch triggered by one returns no messages, as when another subscriber got them first. A fetch that returns messages resets the delay.
+- **`_fetch_backoff_factor`** (default: `2`) — Multiplier applied to the interval after each fetch that returns no messages, up to `max_fetch_interval`. With LISTEN/NOTIFY, also applied to the delay before reacting to notifications after each fetch triggered by one that returns no messages.
 - **`_publication_rate_stale_after_factor`** (default: `4`) — Multiplier for `max_fetch_interval` after which a publication-rate estimate is discarded. The effective limit is at least 1 second.
 - **`_publication_rate_half_life_factor`** (default: `1`) — Multiplier for `max_fetch_interval` used as the half-life of the publication-rate estimate. The effective half-life is at least 1 second.
-- **`_min_expected_fetch_size`** (default: `1`) — Number of messages a publication-rate estimate aims to accumulate before the next fetch. The resulting interval does not exceed `max_fetch_interval`.
+- **`_min_expected_fetch_size`** (default: `1`) — Number of messages a publication-rate estimate aims to accumulate before the next fetch. The resulting interval does not exceed `max_fetch_interval`. With LISTEN/NOTIFY, notifications trigger a fetch once they report this many messages since the previous fetch, and fewer notified messages are fetched `max_fetch_interval` after it.
 - **`_fetch_interval_headroom_factor`** (default: `1.5`) — Multiplier for the interval in which a publication-rate estimate expects `_min_expected_fetch_size` messages to accumulate. The resulting interval does not exceed `max_fetch_interval`.
 - **`_latency_averaging_window`** (default: `20`) — Number of samples in the moving average of fetch latency, flush latency, and handler duration.
 - **`_default_refill_threshold_to_worker_count_factor`** (default: `2`) — Multiplier for `max_workers` that sets the fetch threshold until the first handler duration is measured. A fetch is triggered once the number of queued messages drops to the threshold.
@@ -264,6 +266,30 @@ With `max_workers` greater than 1, workers gather batches one at a time and hand
 
 
 Automatic outcomes via [`ack_policy`](#automatic-via-ackpolicy){.internal-link} and [manual](#manual){.internal-link} operations on `SqlBrokerBatchMessage` apply to the whole batch; [manual](#manual){.internal-link} operations on the individual `SqlBrokerMessage` objects in `.messages` apply per message.
+
+## LISTEN/NOTIFY
+
+On PostgreSQL, subscribers can use [`LISTEN/NOTIFY`](https://www.postgresql.org/docs/current/sql-notify.html){.external-link target="_blank"} to fetch new messages without waiting for the next poll. Notifications are only hints: subscribers keep polling, so a lost notification can delay a message but never loses it.
+
+```python linenums="1"
+{!> docs_src/sqlbroker/notify.py !}
+```
+
+Publishing sends a notification for each queue it inserts into, in the same statement and transaction as the insert, so the notification is delivered on commit and dropped on rollback. The broker listens for the queues of its subscribers on a connection outside the engine's pool. A notification makes a subscriber fetch right away, subject to `min_fetch_interval` and `_min_expected_fetch_size`, unless its recent fetches triggered by notifications came back empty, e.g. because other subscribers got the messages first: those slow down its reactions as `_fetch_backoff_seed` and `_fetch_backoff_factor` describe. Messages whose `next_attempt_at` is in the future are fetched when they become due, and so are messages Nacked with a retry.
+
+#### Notify parameters
+
+- **`publish`** (default: `True`) — Send notifications whenever the broker makes messages available: on publishing, when a stopping subscriber returns its acquired messages, and when stuck messages are released.
+- **`listen`** (default: `True`) — Listen for notifications for the queues of the broker's subscribers. Requires the `asyncpg` driver.
+- **`listen_dsn`** (default: `None`) — SQLAlchemy URL for the listener's connection, for setups where `engine` connects through a pooler in transaction mode, such as PgBouncer, which doesn't support `LISTEN`. `None` connects with the settings of `engine`.
+
+`broker.listener_healthy` tells whether the listener is connected and listening for the queues of all running subscribers. While it isn't, e.g. because its connection failed, the broker logs an error, subscribers poll, and the listener reconnects.
+
+Before enabling notifications, consider their costs in PostgreSQL:
+
+- Transactions that send notifications commit one at a time, under a lock shared by the whole database cluster, whether or not anyone listens. Compare publishing throughput with and without notifications.
+- If the notification queue fills up, e.g. because a listening session is stuck inside a transaction, commits that send notifications fail, including those of your own transactions when publishing with `connection`. Monitor `pg_notification_queue_usage()`.
+- A transaction that sent a notification can't be prepared for two-phase commit.
 
 ## Transactional outbox
 

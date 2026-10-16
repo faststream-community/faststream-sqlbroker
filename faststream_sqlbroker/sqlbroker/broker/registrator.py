@@ -58,6 +58,7 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
         fetch_size: int,
         max_fetch_interval: float,
         min_fetch_interval: float | None = None,
+        notifications_max_fetch_interval: float | None = None,
         max_not_processed_factor: float = MAX_NOT_PROCESSED_FACTOR_DEFAULT,
         max_not_persisted_factor: float = MAX_NOT_PERSISTED_FACTOR_DEFAULT,
         max_flush_interval: float,
@@ -119,7 +120,9 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
             acquired-but-not-yet-processed or acquired-but-not-yet-persisted set
             has less free capacity.
         max_fetch_interval:
-            Maximum interval between consecutive fetches.
+            Maximum interval between consecutive fetches. With
+            `notifications_max_fetch_interval` set and the LISTEN/NOTIFY listener
+            healthy, it only bounds how long notified messages wait.
         min_fetch_interval:
             Minimum interval between consecutive fetches. `None` imposes no
             minimum. If the last fetch was full (returned as many messages as
@@ -127,7 +130,15 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
             fetch interval has passed, and (ii) capacity equal to the fetch
             batch size has freed up in both the acquired-but-not-yet-processed
             and acquired-but-not-yet-persisted sets. A nonzero value might
-            degrade performance and emits a warning.
+            degrade performance and emits a warning. With LISTEN/NOTIFY, a fetch
+            triggered by a notification also happens no sooner than this
+            interval after the previous fetch, so a nonzero value debounces
+            notifications.
+        notifications_max_fetch_interval:
+            Interval between polls while the LISTEN/NOTIFY listener is healthy, in
+            place of the empty-fetch backoff and the publication-rate estimate.
+            These polls only catch messages whose notifications were lost or
+            never sent. `None` polls as without LISTEN/NOTIFY.
         max_not_processed_factor:
             Multiplier for `fetch_size` to cap the size of the set of
             acquired-but-not-yet-processed messages.
@@ -176,10 +187,15 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
             (`message_archive_table_name`).
         _fetch_backoff_seed:
             Initial interval after a fetch that returns no messages. Later empty
-            fetches wait longer, up to `max_fetch_interval`.
+            fetches wait longer, up to `max_fetch_interval`. With LISTEN/NOTIFY,
+            also the initial delay before reacting to notifications once a fetch
+            triggered by one returns no messages, as when another subscriber got
+            them first. A fetch that returns messages resets the delay.
         _fetch_backoff_factor:
             Multiplier applied to the interval after each fetch that returns no
-            messages, up to `max_fetch_interval`.
+            messages, up to `max_fetch_interval`. With LISTEN/NOTIFY, also
+            applied to the delay before reacting to notifications after each
+            fetch triggered by one that returns no messages.
         _publication_rate_stale_after_factor:
             Multiplier for `max_fetch_interval` after which a publication-rate
             estimate is discarded. The effective limit is at least 1 second.
@@ -190,7 +206,10 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
         _min_expected_fetch_size:
             Number of messages a publication-rate estimate aims to accumulate
             before the next fetch. The resulting interval does not exceed
-            `max_fetch_interval`.
+            `max_fetch_interval`. With LISTEN/NOTIFY, notifications trigger a
+            fetch once they report this many messages since the previous fetch,
+            and fewer notified messages are fetched `max_fetch_interval` after
+            it.
         _fetch_interval_headroom_factor:
             Multiplier for the interval in which a publication-rate estimate
             expects `_min_expected_fetch_size` messages to accumulate. The
@@ -234,6 +253,7 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
             fetch_size=fetch_size,
             max_fetch_interval=max_fetch_interval,
             min_fetch_interval=min_fetch_interval,
+            notifications_max_fetch_interval=notifications_max_fetch_interval,
             max_not_processed_factor=max_not_processed_factor,
             max_not_persisted_factor=max_not_persisted_factor,
             max_flush_interval=max_flush_interval,

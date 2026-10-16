@@ -2156,41 +2156,39 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         assert json.loads(acked["payload"]) == {"message": "hello1"}
         assert acked["attempts_count"] == 1
         assert acked["deliveries_count"] == 1
-        assert as_datetime(acked["created_at"]) < datetime.now(
-            tz=timezone.utc
-        ).replace(tzinfo=None)
+        assert as_datetime(acked["created_at"]) < datetime.now(tz=timezone.utc).replace(
+            tzinfo=None
+        )
         assert as_datetime(acked["first_attempt_at"]) < datetime.now(
             tz=timezone.utc
         ).replace(tzinfo=None)
-        assert as_datetime(acked["first_attempt_at"]) > as_datetime(
-            acked["created_at"]
-        )
+        assert as_datetime(acked["first_attempt_at"]) > as_datetime(acked["created_at"])
         assert as_datetime(acked["last_attempt_at"]) == as_datetime(
             acked["first_attempt_at"]
         )
-        assert as_datetime(acked["archived_at"]) < datetime.now(
-            tz=timezone.utc
-        ).replace(tzinfo=None)
-        assert as_datetime(acked["archived_at"]) >= as_datetime(
-            acked["first_attempt_at"]
+        assert as_datetime(acked["archived_at"]) < datetime.now(tz=timezone.utc).replace(
+            tzinfo=None
         )
+        assert as_datetime(acked["archived_at"]) >= as_datetime(acked["first_attempt_at"])
         assert rejected["queue"] == "default1"
         assert json.loads(rejected["payload"]) == {"message": "hello2"}
         assert rejected["attempts_count"] == 1
         assert rejected["deliveries_count"] == 1
-        assert as_datetime(rejected["created_at"]) < datetime.now(tz=timezone.utc).replace(
-            tzinfo=None
-        )
+        assert as_datetime(rejected["created_at"]) < datetime.now(
+            tz=timezone.utc
+        ).replace(tzinfo=None)
         assert as_datetime(rejected["first_attempt_at"]) < datetime.now(
             tz=timezone.utc
         ).replace(tzinfo=None)
-        assert as_datetime(rejected["first_attempt_at"]) > as_datetime(rejected["created_at"])
+        assert as_datetime(rejected["first_attempt_at"]) > as_datetime(
+            rejected["created_at"]
+        )
         assert as_datetime(rejected["last_attempt_at"]) == as_datetime(
             rejected["first_attempt_at"]
         )
-        assert as_datetime(rejected["archived_at"]) < datetime.now(tz=timezone.utc).replace(
-            tzinfo=None
-        )
+        assert as_datetime(rejected["archived_at"]) < datetime.now(
+            tz=timezone.utc
+        ).replace(tzinfo=None)
         assert as_datetime(rejected["archived_at"]) >= as_datetime(
             rejected["first_attempt_at"]
         )

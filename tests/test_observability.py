@@ -103,9 +103,7 @@ async def test_snapshot_and_sampler_populate_persisted_state(
         == 1
     )
     assert (
-        _sample(
-            registry, "sqlbroker_messages", {"queue": "orders", "state": "fetched"}
-        )
+        _sample(registry, "sqlbroker_messages", {"queue": "orders", "state": "fetched"})
         == 1
     )
     assert (

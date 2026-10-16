@@ -85,9 +85,11 @@ As of now, to achieve processing strictly in the order of `next_attempt_at` (or 
 
 As of now, fanout, where each of the consumer groups processes every message, is not supported.
 
-### No LISTEN/NOTIFY
+### LISTEN/NOTIFY
 
-As of now, `LISTEN/NOTIFY` is not supported.
+On PostgreSQL, [`LISTEN/NOTIFY`](../sqlbroker/tutorial.md#listennotify){.internal-link} lets subscribers fetch new messages without waiting for the next poll. Each queue of each message table has its own channel, named `sqlbroker_v1_` followed by a hash of the table and queue names. A notification's payload is a JSON object: `count` is the number of messages it stands for, and `next_attempt_at` is the earliest of their stored `next_attempt_at` values, in seconds since the epoch, so that a subscriber fetches them once they're due by its own clock. A notification without such a payload, e.g. a manual `NOTIFY`, stands for one message that's due.
+
+Notifications are hints. A subscriber fetches only when it has capacity for more messages, and it keeps polling to find messages whose notifications were lost. Whenever its listener connects or fails, it fetches without waiting for a notification, since those sent while it wasn't listening are lost.
 
 ## SQL Statements
 
