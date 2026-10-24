@@ -110,7 +110,7 @@ def test_listener_health_change_restarts_poll_backoff_from_seed() -> None:
     assert scheduler.next_fetch_at == pytest.approx(completed_at + 0.01)
 
 
-def test_notifications_below_min_expected_fetch_size_wait_for_max_interval() -> None:
+def test_notifications_below_min_expected_fetch_size_wait_for_next_poll() -> None:
     scheduler = make_scheduler(
         min_interval=0.05, min_expected_fetch_size=5, notifications_max_interval=30
     )
@@ -118,7 +118,7 @@ def test_notifications_below_min_expected_fetch_size_wait_for_max_interval() -> 
 
     for received_at in (0.1, 0.2, 0.3, 0.4):
         scheduler.log_notification(received_at=received_at)
-        assert scheduler.next_fetch_at == pytest.approx(completed_at + 1)
+        assert scheduler.next_fetch_at == pytest.approx(completed_at + 30)
 
     scheduler.log_notification(received_at=0.5)
     assert scheduler.next_fetch_at == pytest.approx(0.5)
@@ -143,7 +143,7 @@ def test_messages_notified_during_fetch_count_toward_next_fetch() -> None:
     scheduler.log_fetch_start(started_at=1)
     scheduler.log_notification(received_at=1 + FETCH_LATENCY / 2)
     scheduler.log_fetch(received_count=2, requested_count=10, completed_at=1.005)
-    assert scheduler.next_fetch_at == pytest.approx(2.005)
+    assert scheduler.next_fetch_at == pytest.approx(31.005)
 
     scheduler.log_notification(received_at=1.5)
     assert scheduler.next_fetch_at == pytest.approx(1.5)
@@ -193,7 +193,7 @@ def test_notifications_due_later_add_up_to_min_expected_fetch_size() -> None:
 
     scheduler.log_notification(received_at=0.1)
     scheduler.log_notification(due_at=0.6, received_at=0.1)
-    assert scheduler.next_fetch_at == pytest.approx(completed_at + 1)
+    assert scheduler.next_fetch_at == pytest.approx(completed_at + 30)
 
     scheduler.log_notification(due_at=0.3, received_at=0.1)
     assert scheduler.next_fetch_at == pytest.approx(0.6)

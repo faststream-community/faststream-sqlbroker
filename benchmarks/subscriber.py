@@ -396,8 +396,7 @@ CASES = {
     # arrivals-many-brokers with its rate redrawn every 0.5 s as in arrivals-bursty: a
     # third of the periods exceed the brokers' capacity, and the queue they build drains
     # only in lulls. Messages still queued at the end of the window don't count in
-    # wait ms, which so understates the latency. The baseline for
-    # arrivals-many-brokers-notify-bursty.
+    # wait ms, which so understates the latency.
     "arrivals-many-brokers-bursty": Case(
         brokers=6,
         handler_sleep=0.04,
@@ -409,7 +408,7 @@ CASES = {
     #
     # The same bursts with the brokers also fetching on notifications: whether those
     # that reach all brokers at once keep up with the bursts better than polling.
-    "arrivals-many-brokers-notify-bursty": Case(
+    "arrivals-many-brokers-bursty-notify": Case(
         brokers=6,
         handler_sleep=0.04,
         arrival_rate=1400,

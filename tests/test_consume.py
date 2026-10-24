@@ -9,7 +9,7 @@ import tracemalloc
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 from faststream import AckPolicy
@@ -745,6 +745,80 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         assert result_2[0]["last_attempt_at"] is None
 
     @pytest.mark.asyncio()
+    @pytest.mark.parametrize("batch", (False, True), ids=("batch=False", "batch=True"))
+    async def test_consume_requeue_on_graceful_timeout(
+        self,
+        engine: AsyncEngine,
+        recreate_tables: None,
+        event: asyncio.Event,
+        batch: bool,
+    ) -> None:
+        """When graceful_timeout cancels an in-flight consume, the message is
+        flushed back to PUBLISHED.
+        """
+        async with self.get_broker(engine=engine, graceful_timeout=0.1) as broker:
+            attempted: list[Any] = []
+
+            @broker.subscriber(
+                queues=["default1"],
+                max_workers=1,
+                retry_strategy=ConstantRetryStrategy(
+                    delay_seconds=10, max_total_delay_seconds=None, max_attempts=None
+                ),
+                max_fetch_interval=0.1,
+                min_fetch_interval=0.1,
+                fetch_size=5,
+                max_not_processed_factor=1,
+                max_flush_interval=0.1,
+                release_stuck_interval=10,
+                release_stuck_timeout=10,
+                max_deliveries=20,
+                ack_policy=AckPolicy.NACK_ON_ERROR,
+                batch=batch,
+                batch_max_records=1 if batch else None,
+                _batch_max_accumulation_timeout_factor=0,
+            )
+            async def handler(msg: Any) -> None:
+                nonlocal attempted
+                if batch:
+                    attempted.extend(msg)
+                else:
+                    attempted.append(msg)
+                event.set()
+                await asyncio.sleep(1)
+
+            await broker.publish({"message": "hello1"}, queue="default1")
+            await broker.start()
+            await asyncio.wait_for(event.wait(), timeout=self.timeout)
+            await broker.stop()
+            await asyncio.sleep(0.2)
+
+            assert len(attempted) == 1
+
+            async with engine.begin() as conn:
+                result = await conn.execute(text("SELECT * FROM message;"))
+            result = result.mappings().one()
+            assert result["queue"] == "default1"
+            assert json.loads(result["payload"]) == {"message": "hello1"}
+            assert result["state"] == SqlBrokerMessageState.PUBLISHED.name
+            assert result["attempts_count"] == 0
+            assert result["deliveries_count"] == 1
+            assert as_datetime(result["created_at"]) < datetime.now(
+                tz=timezone.utc
+            ).replace(tzinfo=None)
+            assert result["first_attempt_at"] == None
+            assert result["last_attempt_at"] == None
+            assert as_datetime(result["next_attempt_at"]) <= as_datetime(
+                datetime.now(tz=timezone.utc).replace(tzinfo=None)
+            )
+            assert result["acquired_at"] is None
+
+            await broker.start()
+            await asyncio.sleep(0.5)
+
+            assert len(attempted) == 2
+
+    @pytest.mark.asyncio()
     async def test_consume_manual_ack_takes_precedence(
         self,
         engine: AsyncEngine,
@@ -1003,6 +1077,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         assert isinstance(message_, SqlBrokerMessage)
         assert message_.headers == {
             "content-type": "application/json",
+            "correlation_id": ANY,
             "header_1": "value_1",
         }
         assert isinstance(broker_, SqlBroker)
@@ -1198,17 +1273,20 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         broker: SqlBroker,
         batch: bool,
     ) -> None:
-        """After first batch was fully processed, next fetch
-        happened immediately.
+        """The first fetch was full and used up capacity, so the next one
+        happened as soon as handlers freed it rather than after
+        `max_fetch_interval`.
         """
         attempted = []
+        client = broker.config.broker_config.client
+        client.fetch = AsyncMock(wraps=client.fetch)
 
         @broker.subscriber(
             queues=["default1"],
             max_workers=4,
             retry_strategy=NoRetryStrategy(),
-            max_fetch_interval=10,
             min_fetch_interval=0,
+            max_fetch_interval=10,
             fetch_size=4,
             max_not_processed_factor=1,
             max_flush_interval=0.1,
@@ -1234,16 +1312,18 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
 
         await asyncio.sleep(0.5)
         assert len(attempted) == 4
+        assert client.fetch.await_count == 1
 
         await asyncio.sleep(1)
         assert len(attempted) == 7
 
     @pytest.mark.asyncio()
-    async def test_consume_fetch_intervals_immediate_fetch_to_fill_capacity(
+    async def test_consume_fetch_intervals_immediate_fetch_to_refill(
         self, engine: AsyncEngine, recreate_tables: None, broker: SqlBroker
     ) -> None:
-        """After first fetch, next fetch happened immediately to
-        fill up capacity, because of the overfetch factor.
+        """The first fetch was full, so once workers took its messages, the
+        next one happened immediately to refill the queue up to `fetch_size`.
+        No more followed, although the overfetch factors left capacity for them.
         """
         attempted = []
         client = broker.config.broker_config.client
@@ -1256,7 +1336,8 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             max_fetch_interval=10,
             min_fetch_interval=0,
             fetch_size=4,
-            max_not_processed_factor=2,
+            max_not_processed_factor=3,
+            max_not_persisted_factor=3,
             max_flush_interval=0.1,
             release_stuck_interval=10,
             release_stuck_timeout=10,
@@ -1268,7 +1349,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             attempted.append(msg)
             await asyncio.sleep(4)
 
-        for _ in range(7):
+        for _ in range(20):
             await broker.publish({"message": "hello"}, queue="default1")
         await broker.start()
 
@@ -1281,10 +1362,15 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
     async def test_consume_fetch_intervals_nonfull_fetch(
         self, engine: AsyncEngine, recreate_tables: None, broker: SqlBroker
     ) -> None:
-        """Because the first fetch wasn't full, next fetch happened after
-        max_fetch_interval despite batch being exhausted.
+        """The second fetch wasn't full and found the 1 message published in the
+        second since the empty first one, so the next fetch happened 1.5 s later,
+        when that publication rate was expected to bring
+        `_fetch_interval_headroom_factor` times `_min_expected_fetch_size`
+        messages.
         """
         attempted = []
+        client = broker.config.broker_config.client
+        client.fetch = AsyncMock(wraps=client.fetch)
 
         @broker.subscriber(
             queues=["default1"],
@@ -1299,21 +1385,65 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             release_stuck_timeout=10,
             max_deliveries=20,
             ack_policy=AckPolicy.NACK_ON_ERROR,
+            _fetch_backoff_seed=1,
+            _min_expected_fetch_size=1,
+            _fetch_interval_headroom_factor=1.5,
         )
         async def handler(msg: Any) -> None:
             nonlocal attempted
             attempted.append(msg)
 
-        for _ in range(3):
-            await broker.publish({"message": "hello"}, queue="default1")
         await broker.start()
 
         await asyncio.sleep(0.5)
         await broker.publish({"message": "hello"}, queue="default1")
 
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(1)
+        await broker.publish({"message": "hello"}, queue="default1")
 
-        assert len(attempted) == 3
+        await asyncio.sleep(0.5)
+        assert len(attempted) == 1
+        assert client.fetch.await_count == 2
+
+        await asyncio.sleep(1)
+        assert len(attempted) == 2
+        assert client.fetch.await_count == 3
+
+    @pytest.mark.asyncio()
+    async def test_consume_fetch_intervals_empty_fetch_backoff(
+        self, engine: AsyncEngine, recreate_tables: None, broker: SqlBroker
+    ) -> None:
+        """Intervals after empty fetches started at `_fetch_backoff_seed` and
+        grew by `_fetch_backoff_factor` up to `max_fetch_interval`.
+        """
+        client = broker.config.broker_config.client
+        client.fetch = AsyncMock(wraps=client.fetch)
+
+        @broker.subscriber(
+            queues=["default1"],
+            max_workers=4,
+            retry_strategy=NoRetryStrategy(),
+            max_fetch_interval=1,
+            min_fetch_interval=0,
+            fetch_size=4,
+            max_not_processed_factor=1,
+            max_flush_interval=0.1,
+            release_stuck_interval=10,
+            release_stuck_timeout=10,
+            max_deliveries=20,
+            ack_policy=AckPolicy.NACK_ON_ERROR,
+            _fetch_backoff_seed=0.2,
+            _fetch_backoff_factor=4,
+        )
+        async def handler(msg: Any) -> None: ...
+
+        await broker.start()
+
+        await asyncio.sleep(1.5)
+        assert client.fetch.await_count == 3
+
+        await asyncio.sleep(1)
+        assert client.fetch.await_count == 4
 
     @pytest.mark.asyncio()
     async def test_consume_max_not_persisted_factor(
@@ -1333,6 +1463,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             fetch_size=4,
             max_not_processed_factor=2,
             max_not_persisted_factor=4,
+            min_flush_interval=5,
             max_flush_interval=5,
             release_stuck_interval=10,
             release_stuck_timeout=10,
@@ -1352,48 +1483,6 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
 
         assert len(fetched) == 16
         assert client.fetch.await_count == 4
-
-    @pytest.mark.asyncio()
-    async def test_consume_max_not_persisted_factor_freed_capacity(
-        self, engine: AsyncEngine, recreate_tables: None, broker: SqlBroker
-    ) -> None:
-        """Top up freed `max_not_persisted_factor` capacity."""
-        client = broker.config.broker_config.client
-        client.fetch = AsyncMock(wraps=client.fetch)
-        fetched = []
-
-        @broker.subscriber(
-            queues=["default1"],
-            max_workers=4,
-            retry_strategy=NoRetryStrategy(),
-            max_fetch_interval=10,
-            min_fetch_interval=0,
-            fetch_size=4,
-            max_not_processed_factor=2,
-            max_not_persisted_factor=4,
-            max_flush_interval=2,
-            release_stuck_interval=10,
-            release_stuck_timeout=10,
-            max_deliveries=20,
-            ack_policy=AckPolicy.NACK_ON_ERROR,
-        )
-        async def handler(msg: Any) -> None:
-            nonlocal fetched
-            await asyncio.sleep(0)
-            fetched.append(msg)
-
-        for _ in range(20):
-            await broker.publish({"message": "hello"}, queue="default1")
-        await broker.start()
-
-        await asyncio.sleep(0.5)
-
-        assert len(fetched) == 16
-        assert client.fetch.await_count == 4
-
-        await asyncio.sleep(2)
-
-        assert len(fetched) == 20
 
     @pytest.mark.asyncio()
     async def test_consume_release_stuck(
@@ -1503,80 +1592,6 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
                 )
             assert other["state"] == SqlBrokerMessageState.FETCHED.name
             assert other["acquired_at"] is not None
-
-    @pytest.mark.asyncio()
-    @pytest.mark.parametrize("batch", (False, True), ids=("batch=False", "batch=True"))
-    async def test_consume_requeue_on_graceful_timeout(
-        self,
-        engine: AsyncEngine,
-        recreate_tables: None,
-        event: asyncio.Event,
-        batch: bool,
-    ) -> None:
-        """When graceful_timeout cancels an in-flight consume, the message is
-        flushed back to PUBLISHED.
-        """
-        async with self.get_broker(engine=engine, graceful_timeout=0.1) as broker:
-            attempted: list[Any] = []
-
-            @broker.subscriber(
-                queues=["default1"],
-                max_workers=1,
-                retry_strategy=ConstantRetryStrategy(
-                    delay_seconds=10, max_total_delay_seconds=None, max_attempts=None
-                ),
-                max_fetch_interval=0.1,
-                min_fetch_interval=0.1,
-                fetch_size=5,
-                max_not_processed_factor=1,
-                max_flush_interval=0.1,
-                release_stuck_interval=10,
-                release_stuck_timeout=10,
-                max_deliveries=20,
-                ack_policy=AckPolicy.NACK_ON_ERROR,
-                batch=batch,
-                batch_max_records=1 if batch else None,
-                _batch_max_accumulation_timeout_factor=0,
-            )
-            async def handler(msg: Any) -> None:
-                nonlocal attempted
-                if batch:
-                    attempted.extend(msg)
-                else:
-                    attempted.append(msg)
-                event.set()
-                await asyncio.sleep(1)
-
-            await broker.publish({"message": "hello1"}, queue="default1")
-            await broker.start()
-            await asyncio.wait_for(event.wait(), timeout=self.timeout)
-            await broker.stop()
-            await asyncio.sleep(0.2)
-
-            assert len(attempted) == 1
-
-            async with engine.begin() as conn:
-                result = await conn.execute(text("SELECT * FROM message;"))
-            result = result.mappings().one()
-            assert result["queue"] == "default1"
-            assert json.loads(result["payload"]) == {"message": "hello1"}
-            assert result["state"] == SqlBrokerMessageState.PUBLISHED.name
-            assert result["attempts_count"] == 0
-            assert result["deliveries_count"] == 1
-            assert as_datetime(result["created_at"]) < datetime.now(
-                tz=timezone.utc
-            ).replace(tzinfo=None)
-            assert result["first_attempt_at"] == None
-            assert result["last_attempt_at"] == None
-            assert as_datetime(result["next_attempt_at"]) <= as_datetime(
-                datetime.now(tz=timezone.utc).replace(tzinfo=None)
-            )
-            assert result["acquired_at"] is None
-
-            await broker.start()
-            await asyncio.sleep(0.5)
-
-            assert len(attempted) == 2
 
     @pytest.mark.asyncio()
     async def test_consume_work_sharing(
@@ -2512,8 +2527,16 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         assert bodies_ == [{"message": "hello1"}, {"message": "hello2"}]
         assert isinstance(batch_, SqlBrokerBatchMessage)
         assert [m.headers for m in batch_.messages] == [
-            {"content-type": "application/json", "header_1": "value_1"},
-            {"content-type": "application/json", "header_2": "value_2"},
+            {
+                "content-type": "application/json",
+                "correlation_id": ANY,
+                "header_1": "value_1",
+            },
+            {
+                "content-type": "application/json",
+                "correlation_id": ANY,
+                "header_2": "value_2",
+            },
         ]
         assert isinstance(broker_, SqlBroker)
         assert isinstance(context_, ContextRepo)

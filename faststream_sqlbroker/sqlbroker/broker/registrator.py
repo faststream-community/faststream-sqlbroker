@@ -109,7 +109,7 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
         queues:
             List of queue names to consume from.
         max_workers:
-            Number of concurrent handler coroutines.
+            Number of concurrent handlers.
         retry_strategy:
             Called to determine if and how soon a Nacked message is retried.
         ack_policy:
@@ -120,35 +120,28 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
             acquired-but-not-yet-processed or acquired-but-not-yet-persisted set
             has less free capacity.
         max_fetch_interval:
-            Maximum interval between consecutive fetches. With
-            `notifications_max_fetch_interval` set and the LISTEN/NOTIFY listener
-            healthy, it only bounds how long notified messages wait.
+            Maximum interval between consecutive fetches, unless
+            `notifications_max_fetch_interval` is set and the LISTEN/NOTIFY
+            listener is healthy.
         min_fetch_interval:
             Minimum interval between consecutive fetches. `None` imposes no
-            minimum. If the last fetch was full (returned as many messages as
-            the fetch's limit), the next fetch happens after both (i) minimum
-            fetch interval has passed, and (ii) capacity equal to the fetch
-            batch size has freed up in both the acquired-but-not-yet-processed
-            and acquired-but-not-yet-persisted sets. A nonzero value might
+            minimum. A fetch that returns as many messages as its limit is
+            followed by the next one once this interval has passed and the
+            subscriber is ready for more messages, so a nonzero value might
             degrade performance and emits a warning. With LISTEN/NOTIFY, a fetch
             triggered by a notification also happens no sooner than this
             interval after the previous fetch, so a nonzero value debounces
             notifications.
         notifications_max_fetch_interval:
-            Interval between polls while the LISTEN/NOTIFY listener is healthy, in
-            place of the empty-fetch backoff and the publication-rate estimate.
-            These polls only catch messages whose notifications were lost or
-            never sent. `None` polls as without LISTEN/NOTIFY.
+            Maximum interval between consecutive fetches while the LISTEN/NOTIFY
+            listener is healthy. `None` polls as without LISTEN/NOTIFY.
         max_not_processed_factor:
             Multiplier for `fetch_size` to cap the size of the set of
             acquired-but-not-yet-processed messages.
         max_not_persisted_factor:
             Multiplier for `fetch_size` to cap the size of the set of
             acquired messages whose state has not yet been persisted to the
-            database. Since this set always contains the
-            acquired-but-not-yet-processed one, setting it below
-            `max_not_processed_factor` makes the latter have no effect and emits
-            a warning.
+            database. Should not be smaller than `max_not_processed_factor`.
         max_flush_interval:
             Maximum interval between flushes of processed message state to the database.
         min_flush_interval:
@@ -208,8 +201,9 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
             before the next fetch. The resulting interval does not exceed
             `max_fetch_interval`. With LISTEN/NOTIFY, notifications trigger a
             fetch once they report this many messages since the previous fetch,
-            and fewer notified messages are fetched `max_fetch_interval` after
-            it.
+            and fewer notified messages are fetched no later than
+            `notifications_max_fetch_interval` after it, or `max_fetch_interval`
+            if that is `None`.
         _fetch_interval_headroom_factor:
             Multiplier for the interval in which a publication-rate estimate
             expects `_min_expected_fetch_size` messages to accumulate. The

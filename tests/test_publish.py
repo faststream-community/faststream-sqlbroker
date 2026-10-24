@@ -1,5 +1,6 @@
 import datetime
 import json
+from unittest.mock import ANY
 
 import pytest
 from sqlalchemy import event, text
@@ -335,9 +336,10 @@ class TestPublishBatch(SqlBrokerTestcaseConfig):
         ]
         assert headers[0] == {
             "content-type": "application/json",
+            "correlation_id": ANY,
             "x-custom": "value",
         }
-        assert headers[1] == {"x-custom": "value"}
+        assert headers[1] == {"correlation_id": ANY, "x-custom": "value"}
 
     @pytest.mark.asyncio()
     async def test_publish_batch_uses_per_message_args(
@@ -423,6 +425,7 @@ class TestPublishBatch(SqlBrokerTestcaseConfig):
             },
             {
                 "content-type": "application/json",
+                "correlation_id": ANY,
                 "x-default": "value",
                 "x-shared": "default",
             },

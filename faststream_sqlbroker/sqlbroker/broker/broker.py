@@ -180,6 +180,7 @@ class SqlBroker(
         headers: dict[str, str] | None = None,
         next_attempt_at: datetime | None = None,
         connection: AsyncConnection | None = None,
+        correlation_id: str | None = None,
     ) -> None:
         """Args:
         next_attempt_at: datetime with timezone.
@@ -188,6 +189,7 @@ class SqlBroker(
             message,
             queue=queue,
             headers=headers,
+            correlation_id=correlation_id or self.config.id_generator(),
             next_attempt_at=next_attempt_at,
             connection=connection,
         )
@@ -202,6 +204,7 @@ class SqlBroker(
         headers: dict[str, str] | None = None,
         next_attempt_at: datetime | None = None,
         connection: AsyncConnection | None = None,
+        correlation_id: str | None = None,
     ) -> None:
         """Args:
         next_attempt_at: datetime with timezone.
@@ -213,6 +216,7 @@ class SqlBroker(
             *messages,
             queue=queue,
             headers=headers,
+            correlation_id=correlation_id or self.config.id_generator(),
             next_attempt_at=next_attempt_at,
             connection=connection,
         )

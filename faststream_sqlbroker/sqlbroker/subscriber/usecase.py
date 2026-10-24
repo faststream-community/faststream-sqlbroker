@@ -240,22 +240,6 @@ class SqlBrokerSubscriber(
         self._pending_queue = asyncio.Queue[SqlBrokerInnerMessage]()
         self._tasks.clear()
 
-    @property
-    def _client(self) -> SqlBrokerBaseClient:
-        return cast("SqlBrokerBaseClient", self.config._outer_config.client)
-
-    @property
-    def _listener(self) -> "SqlBrokerListener | None":
-        return self.config._outer_config.listener
-
-    @property
-    def _queues(self) -> list[str]:
-        return [f"{self._outer_config.prefix}{q}" for q in self.config.queues]
-
-    @property
-    def _logger(self) -> "LoggerProto | None":
-        return self._outer_config.logger.logger.logger
-
     async def start(self) -> None:
         self._reset_runtime_state()
 
@@ -318,6 +302,22 @@ class SqlBrokerSubscriber(
             pass
 
     @property
+    def _client(self) -> SqlBrokerBaseClient:
+        return cast("SqlBrokerBaseClient", self.config._outer_config.client)
+
+    @property
+    def _listener(self) -> "SqlBrokerListener | None":
+        return self.config._outer_config.listener
+
+    @property
+    def _queues(self) -> list[str]:
+        return [f"{self._outer_config.prefix}{q}" for q in self.config.queues]
+
+    @property
+    def _logger(self) -> "LoggerProto | None":
+        return self._outer_config.logger.logger.logger
+
+    @property
     def _pending_count(self) -> int:
         return self._pending_queue.qsize()
 
@@ -378,11 +378,11 @@ class SqlBrokerSubscriber(
         self._wake_fetch_loop_event.set()
         self._wake_flush_loop_event.set()
 
-    def _on_notification(self, message_count: int, due_at: float | None) -> None:
+    def on_notification(self, message_count: int, due_at: float | None) -> None:
         self._fetch_scheduler.log_notification(message_count=message_count, due_at=due_at)
         self._fetch_schedule_changed_event.set()
 
-    def _on_listener_health(self, *, healthy: bool) -> None:
+    def on_listener_health(self, *, healthy: bool) -> None:
         self._fetch_scheduler.log_listener_health(healthy=healthy)
         self._fetch_schedule_changed_event.set()
 
@@ -954,35 +954,30 @@ class SqlBrokerSubscriber(
             """
             When to fetch in response to notifications not yet covered by a fetch.
 
-            The fetch waits until min_expected_fetch_size messages are notified and the
-            reaction delay since the last fetch has passed, but no longer than
-            max_interval since the last fetch, and never before the first notification
-            is due.
+            Fetches once min_expected_fetch_size messages are notified and the reaction
+            delay has passed, but no later than notifications_max_interval after the
+            last fetch and no sooner than min_interval after it.
             """
             self._release_due_notifications(now)
             
-            # while a fetch is in flight this counts from the previous fetch, but
-            # log_fetch overwrites next_fetch_at when the fetch completes
             not_covered_notifications_count = (
                 self._notifications_due_count
                 - self._notifications_covered_by_fetch_count
             )
-            if not_covered_notifications_count > 0:
-                first_due_at = now
-            elif self._scheduled_notifications:
-                first_due_at = self._scheduled_notifications[0][0]
-            else:
+            if not_covered_notifications_count <= 0 and not self._scheduled_notifications:
                 return float("inf")
 
-            delay_passed_at = self._last_completed_at + max(
-                self._min_interval, self._reaction_delay
-            )
             reaction_at = max(
                 self._fetch_size_reached_at(now, not_covered_notifications_count),
-                delay_passed_at,
+                self._last_completed_at + self._reaction_delay,
             )
-            deadline_at = max(first_due_at, self._last_completed_at + self._max_interval)
-            return max(now, min(reaction_at, deadline_at))
+            deadline_at = (
+                float("inf")
+                if self._notifications_max_interval is None
+                else self._last_completed_at + self._notifications_max_interval
+            )
+            min_interval_passed_at = self._last_completed_at + self._min_interval
+            return max(now, min_interval_passed_at, min(reaction_at, deadline_at))
 
         def _fetch_size_reached_at(self, now: float, not_covered_notifications_count: int) -> float:
             """

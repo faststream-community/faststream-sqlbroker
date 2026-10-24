@@ -1,5 +1,6 @@
 import asyncio
 from typing import Any
+from unittest.mock import ANY
 
 import pytest
 from faststream import FastStream, TestApp
@@ -229,6 +230,7 @@ async def test_kafka_outbox(
             assert received == payload
             assert handled_headers == {
                 "content-type": "application/json",
+                "correlation_id": ANY,
                 **publish_headers,
             }
             assert received_headers is not None

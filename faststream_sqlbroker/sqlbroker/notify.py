@@ -242,7 +242,7 @@ class SqlBrokerListener:
                 and channels <= self._listened_channels
             ):
                 self._healthy_subscribers.add(subscriber)
-                subscriber._on_listener_health(healthy=True)
+                subscriber.on_listener_health(healthy=True)
 
     def _dispatch(self, _connection: Any, _pid: int, channel: str, payload: str) -> None:
         message_count, next_attempt_at = _parse_payload(payload)
@@ -251,11 +251,11 @@ class SqlBrokerListener:
         )
         for subscriber, channels in self._subscribers.items():
             if channel in channels:
-                subscriber._on_notification(message_count, due_at)
+                subscriber.on_notification(message_count, due_at)
 
     async def _disconnect(self) -> None:
         for subscriber in self._healthy_subscribers:
-            subscriber._on_listener_health(healthy=False)
+            subscriber.on_listener_health(healthy=False)
         self._healthy_subscribers.clear()
         self._listened_channels.clear()
 
