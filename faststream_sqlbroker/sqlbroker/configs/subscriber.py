@@ -48,16 +48,14 @@ class SqlBrokerSubscriberConfig(SubscriberUsecaseConfig):
     _batch_max_records_explicit: bool = False
 
     def validate(self) -> None:
-        if (
-            self.retain_in_archive_on_ack or self.retain_in_archive_on_reject
-        ) and self._outer_config.message_archive_table_name is None:
-            msg = (
-                "retain_in_archive_on_ack and retain_in_archive_on_reject require an "
-                "archive table, but the broker was configured without one "
-                "(message_archive_table_name=None). Either set "
-                "message_archive_table_name on the broker or disable both retain options "
-                "on the subscriber."
-            )
+        self.validate_archive_table()
+
+        if self.fetch_size * self.max_not_processed_factor < 1:
+            msg = "fetch_size * max_not_processed_factor must be at least 1"
+            raise SetupError(msg)
+
+        if self.fetch_size * self.max_not_persisted_factor < 1:
+            msg = "fetch_size * max_not_persisted_factor must be at least 1"
             raise SetupError(msg)
 
         if self.batch and not (
@@ -186,6 +184,19 @@ class SqlBrokerSubscriberConfig(SubscriberUsecaseConfig):
                 UserWarning,
                 stacklevel=4,
             )
+
+    def validate_archive_table(self) -> None:
+        if (
+            self.retain_in_archive_on_ack or self.retain_in_archive_on_reject
+        ) and self._outer_config.message_archive_table_name is None:
+            msg = (
+                "retain_in_archive_on_ack and retain_in_archive_on_reject require an "
+                "archive table, but the broker was configured without one "
+                "(message_archive_table_name=None). Either set "
+                "message_archive_table_name on the broker or disable both retain options "
+                "on the subscriber."
+            )
+            raise SetupError(msg)
 
     @property
     def ack_policy(self) -> AckPolicy:

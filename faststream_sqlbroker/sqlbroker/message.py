@@ -44,6 +44,7 @@ class SqlBrokerInnerMessage:
         last_attempt_at: datetime | None,
         acquired_at: datetime | None,
         retry_strategy: RetryStrategyProto | None = None,
+        logger: "LoggerProto | None" = None,
     ) -> None:
         self.id = id
         self.queue = queue
@@ -59,6 +60,7 @@ class SqlBrokerInnerMessage:
         self.acquired_at = acquired_at
 
         self.retry_strategy = retry_strategy
+        self.logger = logger
 
         self._state_set = False
 
@@ -93,13 +95,7 @@ class SqlBrokerInnerMessage:
         self.acquired_at = None
 
     def _nack(self) -> None:
-        if self.retry_strategy is None or not (
-            next_attempt_at := self.retry_strategy.get_next_attempt_at(
-                first_attempt_at=cast("datetime", self.first_attempt_at),
-                last_attempt_at=cast("datetime", self.last_attempt_at),
-                attempts_count=self.attempts_count,
-            )
-        ):
+        if (next_attempt_at := self._get_next_attempt_at()) is None:
             self._reject()
         else:
             self.state = SqlBrokerMessageState.NACKED
@@ -123,6 +119,26 @@ class SqlBrokerInnerMessage:
             self.state = SqlBrokerMessageState.PUBLISHED
         self._state_set = True
         self.acquired_at = None
+
+    def _get_next_attempt_at(self) -> datetime | None:
+        if self.retry_strategy is None:
+            return None
+
+        try:
+            return self.retry_strategy.get_next_attempt_at(
+                first_attempt_at=cast("datetime", self.first_attempt_at),
+                last_attempt_at=cast("datetime", self.last_attempt_at),
+                attempts_count=self.attempts_count,
+            )
+        except Exception as exc:
+            if self.logger:
+                self.logger.log(
+                    logging.ERROR,
+                    f"Retry strategy failed to compute the next attempt time for "
+                    f"message {self} and the message was rejected.",
+                    exc_info=exc,
+                )
+            return None
 
     def _record_attempt(self) -> None:
         self.attempts_count += 1

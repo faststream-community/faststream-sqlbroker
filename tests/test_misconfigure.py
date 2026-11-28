@@ -378,6 +378,23 @@ async def test_route_can_disable_archive_without_archive_table(
 
 
 @pytest.mark.asyncio()
+async def test_fail_on_start_when_router_subscriber_archives_without_archive_table(
+    broker_without_archive: SqlBroker,
+) -> None:
+    router = SqlBrokerRouter()
+    subscriber = router.subscriber(
+        queues=["test"],
+        max_fetch_interval=1.0,
+        fetch_size=10,
+        max_flush_interval=0.1,
+    )
+    broker_without_archive.include_router(router)
+
+    with pytest.raises(SetupError, match="require an archive table"):
+        await subscriber.start()
+
+
+@pytest.mark.asyncio()
 async def test_warn_when_ack_first_used(broker: SqlBroker) -> None:
     with pytest.warns(
         UserWarning,

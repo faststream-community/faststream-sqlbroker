@@ -52,6 +52,7 @@ _FETCH_CLIENT_ERROR_MESSAGE = "SqlBrokerClient fetch error"
 _FLUSH_CLIENT_ERROR_MESSAGE = "SqlBrokerClient flush error"
 _RELEASE_STUCK_CLIENT_ERROR_MESSAGE = "SqlBrokerClient release stuck error"
 _STOP_FLUSH_CLIENT_ERROR_MESSAGE = "SqlBrokerClient flush error on stop"
+_STOP_ERROR_MESSAGE = "SqlBrokerSubscriber stop error"
 # beyond this many notified messages that aren't due yet, they're left to polling
 _MAX_SCHEDULED_NOTIFICATIONS = 10_000
 
@@ -71,7 +72,7 @@ class StopAwareWaitMixin:
         timeout: float | None = None,
         *,
         on_orphaned_result: Callable[[_CoroutineReturnType], None] | None = None,
-    ) -> tuple[_CoroutineReturnType | None, bool]:
+    ) -> _CoroutineReturnType | None:
         match awaitable:
             case asyncio.Task():
                 operation_task: asyncio.Task[_CoroutineReturnType] = awaitable
@@ -86,13 +87,13 @@ class StopAwareWaitMixin:
             )
 
             if operation_task in done:
-                return operation_task.result(), self._stop_event.is_set()
+                return operation_task.result()
 
             operation_task.cancel()
             await asyncio.gather(operation_task, return_exceptions=True)
             if operation_task.cancelled():
-                return None, self._stop_event.is_set()
-            return operation_task.result(), self._stop_event.is_set()
+                return None
+            return operation_task.result()
 
         except asyncio.CancelledError:
             operation_task.cancel()
@@ -201,15 +202,12 @@ class SqlBrokerSubscriber(
             config._max_flushable_count_to_fetch_size_factor
         )
 
-        self.graceful_timeout = self._outer_config.graceful_timeout
-
         self._flushable_queue: list[SqlBrokerInnerMessage] = []
         self._stop_event = asyncio.Event()
         self._wake_fetch_loop_event = asyncio.Event()
         self._fetch_schedule_changed_event = asyncio.Event()
         self._wake_flush_loop_event = asyncio.Event()
-        self._tasks: list[asyncio.Task[Any]] = []
-        self._referenced_tasks: list[asyncio.Task[Any]] = []
+        self._referenced_tasks: set[asyncio.Task[Any]] = set()
 
         self._reset_runtime_state()
 
@@ -238,9 +236,12 @@ class SqlBrokerSubscriber(
         self._not_persisted_count = 0
         self._flushable_queue.clear()
         self._pending_queue = asyncio.Queue[SqlBrokerInnerMessage]()
-        self._tasks.clear()
 
     async def start(self) -> None:
+        # a router subscriber is validated before include_router attaches
+        # the broker's config, so recheck against it
+        self.config.validate_archive_table()
+
         self._reset_runtime_state()
 
         for _ in range(self._worker_count):
@@ -268,8 +269,8 @@ class SqlBrokerSubscriber(
 
         with suppress(asyncio.TimeoutError):
             await asyncio.wait_for(
-                asyncio.gather(*(self._tasks + self.tasks), return_exceptions=True),
-                timeout=self.graceful_timeout,
+                asyncio.gather(*self.tasks, return_exceptions=True),
+                timeout=self._outer_config.graceful_timeout,
             )
 
         try:
@@ -290,10 +291,10 @@ class SqlBrokerSubscriber(
             return await self.process_message(msg)
 
         except StopConsume:
-            self._referenced_tasks.append(asyncio.create_task(self.stop()))
+            self._create_stop_task()
 
         except SystemExit:
-            self._referenced_tasks.append(asyncio.create_task(self.stop()))
+            self._create_stop_task()
 
             if app := self._outer_config.fd_config.context.get("app"):
                 app.exit()
@@ -435,7 +436,10 @@ class SqlBrokerSubscriber(
     async def _worker_loop(self) -> None:
         while True:
             message = await self._await_pending_message_unless_stopped()
-            if not message:
+            if message is None:
+                break
+            if self._stop_event.is_set():
+                self._requeue_fetched_message(message)
                 break
 
             self._wake_fetch_and_flush_loops()
@@ -446,6 +450,7 @@ class SqlBrokerSubscriber(
                     logger=self._logger,
                 ):
                     message.retry_strategy = self._retry_strategy
+                    message.logger = self._logger
                     await self._timers.time_consume(self.consume(message))
 
             except asyncio.CancelledError:
@@ -615,30 +620,32 @@ class SqlBrokerSubscriber(
     ) -> None:
         if self._listener is None:
             return
-        for message in messages:
-            if message.state == SqlBrokerMessageState.NACKED and message.next_attempt_at:
+        notifications = [
+            (
                 # rounded up to whole milliseconds, since the column may round the
                 # stored value up to them
-                self._fetch_scheduler.log_notification(
-                    due_at=monotonic_from_timestamp(
-                        _ceil_to_milliseconds(
-                            message.next_attempt_at.replace(
-                                tzinfo=timezone.utc
-                            ).timestamp()
-                        )
+                monotonic_from_timestamp(
+                    _ceil_to_milliseconds(
+                        message.next_attempt_at.replace(tzinfo=timezone.utc).timestamp()
                     )
-                )
-                self._fetch_schedule_changed_event.set()
+                ),
+                1,
+            )
+            for message in messages
+            if message.state == SqlBrokerMessageState.NACKED and message.next_attempt_at
+        ]
+        if notifications:
+            self._fetch_scheduler.log_notifications(notifications)
+            self._fetch_schedule_changed_event.set()
 
     async def _await_pending_message_unless_stopped(
         self, timeout: float | None = None
     ) -> SqlBrokerInnerMessage | None:
-        message, _ = await self._await_unless_stopped(
+        return await self._await_unless_stopped(
             self._pending_queue.get(),
             timeout=timeout,
             on_orphaned_result=self._requeue_fetched_message,
         )
-        return message
 
     def _requeue_pending_queue(self) -> None:
         while True:
@@ -672,6 +679,16 @@ class SqlBrokerSubscriber(
         message: "StreamMessage[SqlBrokerInnerMessage]",
     ) -> Iterable["PublisherProto"]:
         return ()
+    
+    def _create_stop_task(self) -> None:
+        task = asyncio.create_task(self.stop())
+        self._referenced_tasks.add(task)
+        task.add_done_callback(self._on_referenced_task_done)
+
+    def _on_referenced_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._referenced_tasks.discard(task)
+        if not task.cancelled() and isinstance(exc := task.exception(), Exception):
+            self._log(logging.ERROR, _STOP_ERROR_MESSAGE, exc_info=exc)
 
     class Timers:
         @dataclass(slots=True)
@@ -838,14 +855,22 @@ class SqlBrokerSubscriber(
             due_at: float | None = None,
             received_at: float | None = None,
         ) -> None:
+            self.log_notifications([(due_at, message_count)], received_at=received_at)
+
+        def log_notifications(
+            self,
+            notifications: Iterable[tuple[float | None, int]],
+            received_at: float | None = None,
+        ) -> None:
             received_at = time.monotonic() if received_at is None else received_at
-            if due_at is None or due_at <= received_at:
-                self._notifications_due_count += message_count
-            elif len(self._scheduled_notifications) < _MAX_SCHEDULED_NOTIFICATIONS:
-                heapq.heappush(self._scheduled_notifications, (due_at, message_count))
+            for due_at, message_count in notifications:
+                if due_at is None or due_at <= received_at:
+                    self._notifications_due_count += message_count
+                elif len(self._scheduled_notifications) < _MAX_SCHEDULED_NOTIFICATIONS:
+                    heapq.heappush(self._scheduled_notifications, (due_at, message_count))
             self.next_fetch_at = min(
                 self.next_fetch_at,
-                self._get_next_reaction_at(received_at)
+                self._get_next_reaction_at(received_at),
             )
 
         def log_listener_health(
@@ -955,11 +980,10 @@ class SqlBrokerSubscriber(
             When to fetch in response to notifications not yet covered by a fetch.
 
             Fetches once min_expected_fetch_size messages are notified and the reaction
-            delay has passed, but no later than notifications_max_interval after the
-            last fetch and no sooner than min_interval after it.
+            delay has passed, but no sooner than min_interval after the last fetch.
             """
             self._release_due_notifications(now)
-            
+
             not_covered_notifications_count = (
                 self._notifications_due_count
                 - self._notifications_covered_by_fetch_count
@@ -971,13 +995,8 @@ class SqlBrokerSubscriber(
                 self._fetch_size_reached_at(now, not_covered_notifications_count),
                 self._last_completed_at + self._reaction_delay,
             )
-            deadline_at = (
-                float("inf")
-                if self._notifications_max_interval is None
-                else self._last_completed_at + self._notifications_max_interval
-            )
             min_interval_passed_at = self._last_completed_at + self._min_interval
-            return max(now, min_interval_passed_at, min(reaction_at, deadline_at))
+            return max(now, min_interval_passed_at, reaction_at)
 
         def _fetch_size_reached_at(self, now: float, not_covered_notifications_count: int) -> float:
             """
@@ -987,12 +1006,19 @@ class SqlBrokerSubscriber(
             missing_count = self._min_expected_fetch_size - not_covered_notifications_count
             if missing_count <= 0:
                 return now
-            for due_at, message_count in heapq.nsmallest(
-                missing_count, self._scheduled_notifications
-            ):
+            # visits the scheduled notifications in due order by expanding only the
+            # children of the visited heap nodes, unlike heapq.nsmallest, which scans
+            # the whole heap
+            heap = self._scheduled_notifications
+            candidates = [(heap[0], 0)] if heap else []
+            while candidates:
+                (due_at, message_count), index = heapq.heappop(candidates)
                 missing_count -= message_count
                 if missing_count <= 0:
                     return due_at
+                for child_index in (2 * index + 1, 2 * index + 2):
+                    if child_index < len(heap):
+                        heapq.heappush(candidates, (heap[child_index], child_index))
             return float("inf")
 
 
@@ -1090,6 +1116,7 @@ class SqlBrokerBatchSubscriber(SqlBrokerSubscriber):
                     logger=self._logger,
                 ):
                     message.retry_strategy = self._retry_strategy
+                    message.logger = self._logger
                     to_process.append(message)
 
             try:

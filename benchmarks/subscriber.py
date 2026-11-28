@@ -503,7 +503,7 @@ class FakeListener:
 
     def subscribe(self, subscriber: Any, channels: Iterable[str]) -> None:
         self._subscribers.append(subscriber)
-        subscriber._on_listener_health(healthy=True)
+        subscriber.on_listener_health(healthy=True)
 
     def unsubscribe(self, subscriber: Any) -> None:
         self._subscribers.remove(subscriber)
@@ -518,7 +518,7 @@ class FakeListener:
 
     def _dispatch(self, message_count: int) -> None:
         for subscriber in self._subscribers:
-            subscriber._on_notification(message_count, None)
+            subscriber.on_notification(message_count, None)
 
 
 class FakeClient:
