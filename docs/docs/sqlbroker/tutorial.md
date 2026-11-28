@@ -267,29 +267,27 @@ With `max_workers` greater than 1, workers gather batches one at a time and hand
 
 Automatic outcomes via [`ack_policy`](#automatic-via-ackpolicy){.internal-link} and [manual](#manual){.internal-link} operations on `SqlBrokerBatchMessage` apply to the whole batch; [manual](#manual){.internal-link} operations on the individual `SqlBrokerMessage` objects in `.messages` apply per message.
 
-## LISTEN/NOTIFY
+## Subscriber flow control
 
-On PostgreSQL, subscribers can use [`LISTEN/NOTIFY`](https://www.postgresql.org/docs/current/sql-notify.html){.external-link target="_blank"} to fetch new messages without waiting for the next poll. Notifications are only hints: subscribers keep polling, so a lost notification can delay a message but never loses it.
+### Fetching messages
 
-```python linenums="1"
-{!> docs_src/sqlbroker/notify.py !}
-```
+The subscriber aims to start a refill with just enough messages queued to keep workers busy until the next fetch completes. It estimates that count from recent per-message processing times and the durations of fetches and flushes.
 
-Publishing sends a notification for each queue it inserts into, in the same statement and transaction as the insert, so the notification is delivered on commit and dropped on rollback. The broker listens for the queues of its subscribers on a connection outside the engine's pool. A notification makes a subscriber fetch right away, subject to `min_fetch_interval` and `_min_expected_fetch_size`, unless its recent fetches triggered by notifications came back empty, e.g. because other subscribers got the messages first: those slow down its reactions as `_fetch_backoff_seed` and `_fetch_backoff_factor` describe. Messages whose `next_attempt_at` is in the future are fetched when they become due, and so are messages Nacked with a retry.
+A fetch can start only when the local queue is at or below the refill threshold and both the processing and persistence limits leave room.
 
-#### Notify parameters
+A full fetch suggests a backlog, so the subscriber polls again as soon as it needs a refill and has capacity. After a partial fetch, it uses the observed publication rate to estimate when enough messages will be ready for the next fetch. Empty polls trigger exponential backoff.
 
-- **`publish`** (default: `True`) — Send notifications whenever the broker makes messages available: on publishing, when a stopping subscriber returns its acquired messages, and when stuck messages are released.
-- **`listen`** (default: `True`) — Listen for notifications for the queues of the broker's subscribers. Requires the `asyncpg` driver.
-- **`listen_dsn`** (default: `None`) — SQLAlchemy URL for the listener's connection, for setups where `engine` connects through a pooler in transaction mode, such as PgBouncer, which doesn't support `LISTEN`. `None` connects with the settings of `engine`.
+A notification can bring a poll forward. [See LISTEN/NOTIFY](#listennotify){.internal-link}.
 
-`broker.listener_healthy` tells whether the listener is connected and listening for the queues of all running subscribers. While it isn't, e.g. because its connection failed, the broker logs an error, subscribers poll, and the listener reconnects.
+### Flushing outcomes
 
-Before enabling notifications, consider their costs in PostgreSQL:
+The subscriber flushes when enough outcomes have accumulated, when it needs to free capacity for the next refill, or when the oldest buffered outcome reaches its deadline.
 
-- Transactions that send notifications commit one at a time, under a lock shared by the whole database cluster, whether or not anyone listens. Compare publishing throughput with and without notifications.
-- If the notification queue fills up, e.g. because a listening session is stuck inside a transaction, commits that send notifications fail, including those of your own transactions when publishing with `connection`. Monitor `pg_notification_queue_usage()`.
-- A transaction that sent a notification can't be prepared for two-phase commit.
+### LISTEN/NOTIFY
+
+With PostgreSQL and `asyncpg`, set `notify=SqlBrokerNotifyConfig()` to wake subscribers when a publish commits. A notification can bring a fetch forward when there is demand for a refill and both the processing and persistence limits leave room.
+
+Set `notifications_max_fetch_interval` to poll idle queues less often while the listener is healthy. These polls catch missed notifications. If the listener disconnects, subscribers resume their normal polling schedule.
 
 ## Transactional outbox
 

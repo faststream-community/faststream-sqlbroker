@@ -1,3 +1,9 @@
+@media screen {
+    html {
+        zoom: 85%;
+    }
+}
+
 /* With toc.integrate the right-hand TOC column is gone, so prose would
    otherwise stretch to an uncomfortable reading width. Cap the content measure
    (code blocks still scroll horizontally within this width). */
