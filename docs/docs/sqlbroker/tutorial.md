@@ -271,13 +271,9 @@ Automatic outcomes via [`ack_policy`](#automatic-via-ackpolicy){.internal-link} 
 
 ### Fetching messages
 
-The subscriber aims to start a refill with just enough messages queued to keep workers busy until the next fetch completes. It estimates that count from recent per-message processing times and the durations of fetches and flushes.
-
-A fetch can start only when the local queue is at or below the refill threshold and both the processing and persistence limits leave room.
+The subscriber aims to start a refill with just enough messages queued to keep workers busy until the next fetch completes. It estimates this refill threshold from recent per-message processing times and the durations of fetches and flushes.
 
 A full fetch suggests a backlog, so the subscriber polls again as soon as it needs a refill and has capacity. After a partial fetch, it uses the observed publication rate to estimate when enough messages will be ready for the next fetch. Empty polls trigger exponential backoff.
-
-A notification can bring a poll forward. [See LISTEN/NOTIFY](#listennotify){.internal-link}.
 
 ### Flushing outcomes
 
@@ -285,9 +281,15 @@ The subscriber flushes when enough outcomes have accumulated, when it needs to f
 
 ### LISTEN/NOTIFY
 
-With PostgreSQL and `asyncpg`, set `notify=SqlBrokerNotifyConfig()` to wake subscribers when a publish commits. A notification can bring a fetch forward when there is demand for a refill and both the processing and persistence limits leave room.
+With PostgreSQL and `asyncpg`, set `notify=SqlBrokerNotifyConfig()` on the broker to wake subscribers when a publish commits. A notification can bring a fetch forward when there is demand for a refill.
 
-Set `notifications_max_fetch_interval` to poll idle queues less often while the listener is healthy. These polls catch missed notifications. If the listener disconnects, subscribers resume their normal polling schedule.
+Set `notifications_max_fetch_interval` on the subscriber to poll idle queues less often while the listener is healthy. These polls catch missed notifications. If the listener disconnects, subscribers resume their normal polling schedule.
+
+#### `SqlBrokerNotifyConfig` parameters
+
+- **`publish`** (default: `True`) — Send notifications when the broker publishes messages, returns them on shutdown, or releases stuck messages.
+- **`listen`** (default: `True`) — Listen for notifications on this broker's subscriber queues. Requires `asyncpg`.
+- **`listen_dsn`** (default: `None`) — SQLAlchemy URL for the listener's dedicated connection. `None` uses the broker engine's connection settings.
 
 ## Transactional outbox
 

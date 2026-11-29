@@ -863,6 +863,7 @@ class SqlBrokerSubscriber(
             received_at: float | None = None,
         ) -> None:
             received_at = time.monotonic() if received_at is None else received_at
+            self._release_due_notifications(received_at)
             for due_at, message_count in notifications:
                 if due_at is None or due_at <= received_at:
                     self._notifications_due_count += message_count
@@ -898,6 +899,7 @@ class SqlBrokerSubscriber(
             completed_at: float | None = None,
         ) -> None:
             completed_at = time.monotonic() if completed_at is None else completed_at
+            self._release_due_notifications(completed_at)
 
             self._publication_rate_estimator.log_fetch(
                 received_count=received_count,
@@ -982,8 +984,6 @@ class SqlBrokerSubscriber(
             Fetches once min_expected_fetch_size messages are notified and the reaction
             delay has passed, but no sooner than min_interval after the last fetch.
             """
-            self._release_due_notifications(now)
-
             not_covered_notifications_count = (
                 self._notifications_due_count
                 - self._notifications_covered_by_fetch_count

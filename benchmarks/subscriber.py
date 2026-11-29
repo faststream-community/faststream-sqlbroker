@@ -22,6 +22,9 @@ each publish after --notify-latency.
     uv run python benchmarks/subscriber.py backlog-default --workers 20 --handler-queries 1
     uv run python benchmarks/subscriber.py backlog-default --brokers 3
     uv run python benchmarks/subscriber.py arrivals-sparse --notify --notifications-max-fetch-interval 5
+    uv run python benchmarks/subscriber.py arrivals-burst-recovery --client real
+    uv run python benchmarks/subscriber.py batch-backlog batch-backlog-prefetch --client real
+    uv run python benchmarks/subscriber.py backlog-single-queue backlog-competing-queue --client real
     uv run python benchmarks/subscriber.py --key before-change
     uv run python benchmarks/subscriber.py --compare before-change
 
@@ -30,7 +33,9 @@ Every Case field is also an option that overrides it in all selected cases.
 Postgres and MySQL use the URLs from docker-compose.yaml. --url replaces that URL.
 Arrivals are Poisson, and their rate is scaled by an --arrival-jitter sample
 redrawn every --arrival-jitter-period seconds. They begin --arrivals-delay seconds
-after the brokers start.
+after the brokers start. --burst-rate replaces the base arrival rate between 60%
+and 90% of the publishing duration. --other-queue-messages seeds older ready
+messages on an unsubscribed queue before the measured backlog (real client only).
 
 Metrics cover all brokers over a window that starts --backlog-warmup or
 --arrivals-warmup seconds after the brokers start and ends at 90% of the
@@ -45,8 +50,16 @@ nothing to average in the window are shown as -.
                          per broker
   unpersisted            mean fetched messages whose final state is not yet
                          flushed, per broker
-  avg batch              messages per handler call (batch only)
-  wait ms, p99 ms        publish to handler start (arrivals only)
+  avg batch              messages per handler call, also shown as a size histogram
+  published              messages in successful publish calls started in the window
+  waiting                published messages still awaiting a handler at window end
+  unfinished             published messages still unfinished at the drain deadline
+  drain ms               window end to last cohort handler completion (0 if already done)
+  pub wait ms, pub p99 ms  publish call start to first handler start for that cohort
+
+The arrival cohort is followed for --drain-timeout seconds after window end.
+The p99 is the nearest-rank percentile. Incomplete samples and drains are shown as -.
+Handler throughput and utilization use the original measurement window.
 
 Each case's metrics are saved to the --results file under --key, the start time
 by default. The table below the results shows their change from those saved under
@@ -68,6 +81,7 @@ import statistics
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
+from contextlib import suppress
 from dataclasses import Field, asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -269,10 +283,13 @@ class Case:
     arrival_rate: float = 0.0
     # Backlog only.
     messages: int = 10_000
+    other_queue_messages: int = 0
     # Seconds from the start of the brokers to the start of the measurement window.
     backlog_warmup: float = 1.0
     # Arrivals only.
     duration: float = 10.0
+    drain_timeout: float = 30.0
+    burst_rate: float | None = None
     arrival_jitter: Jitter = Jitter.NONE
     arrival_jitter_period: float = 0.5
     # Seconds from the start of the brokers to the first arrival. Lets the brokers
@@ -287,6 +304,12 @@ class Case:
 class ClientKind(str, Enum):
     FAKE = "fake"
     REAL = "real"
+
+
+BATCH_BACKLOG = Case(workers=1, batch=True, handler_sleep=0.02, messages=30_000)
+SINGLE_QUEUE_BACKLOG = replace(
+    BATCH_BACKLOG, messages=15_000, handler_sleep=0, backlog_warmup=0.25
+)
 
 
 CASES = {
@@ -319,7 +342,7 @@ CASES = {
     #
     # Steady arrivals at 70% of the capacity of backlog-default, with exponential
     # handler durations and lognormal client latencies: the latency from publish to
-    # handler start (wait ms, p99 ms), and the fetches per message it takes to keep it
+    # handler start (pub wait ms, pub p99 ms), and the fetches per message it takes to keep it
     # low.
     "arrivals": Case(
         arrival_rate=1400, handler_jitter=Jitter.EXP, latency_jitter=Jitter.LOGNORMAL
@@ -329,6 +352,8 @@ CASES = {
     # beyond capacity: how fetch scheduling adapts to a changing publication rate, in
     # the latency through bursts and the fetches per message through lulls.
     "arrivals-bursty": Case(arrival_rate=1000, arrival_jitter=Jitter.EXP),
+    # The overload ends at the measurement cutoff, leaving its tail for the drain.
+    "arrivals-burst-recovery": Case(arrival_rate=200, burst_rate=6000),
     #
     # Arrivals at 50 msg/s, a couple per fetch, leave the fetch interval to the
     # publication-rate estimate and the backoff after empty fetches: the balance they
@@ -338,7 +363,7 @@ CASES = {
     # Arrivals at 1,400 msg/s, 70% of the capacity of backlog-default, in one second of
     # every ten on average and none in the rest, with polling backing off to a fetch
     # every 5 s while idle: how long the first messages of a burst wait for the poll
-    # that finds them (wait ms, p99 ms), and the fetches per message that idle polling
+    # that finds them (pub wait ms, pub p99 ms), and the fetches per message that idle polling
     # and its backoff after every burst take (fetch/1k). Arrivals start once polling
     # has backed off, and seed 0 starts seven bursts in the window, after idle gaps of
     # 5 to 17 s, the last a second before the window ends. The baseline for
@@ -383,7 +408,7 @@ CASES = {
     # The same brokers also fetching on notifications, which reach all of them at once:
     # whether the first to lock takes each publish batch while the others' empty fetches
     # back off, which shows as larger and fewer fetches (avg fetch, fetch/1k) and
-    # messages waiting for a free worker at the winner (pending, wait ms).
+    # messages waiting for a free worker at the winner (pending, pub wait ms).
     "arrivals-many-brokers-notify": Case(
         brokers=6,
         handler_sleep=0.04,
@@ -395,8 +420,7 @@ CASES = {
     #
     # arrivals-many-brokers with its rate redrawn every 0.5 s as in arrivals-bursty: a
     # third of the periods exceed the brokers' capacity, and the queue they build drains
-    # only in lulls. Messages still queued at the end of the window don't count in
-    # wait ms, which so understates the latency.
+    # only in lulls.
     "arrivals-many-brokers-bursty": Case(
         brokers=6,
         handler_sleep=0.04,
@@ -444,7 +468,14 @@ CASES = {
     # One worker handles batches of up to 100 messages in 20 ms, up to 5,000 msg/s,
     # while its batch takes 100 of the 150-message not-processed cap: how full flow
     # control keeps the batches (avg batch).
-    "batch-backlog": Case(workers=1, batch=True, handler_sleep=0.02, messages=30_000),
+    "batch-backlog": BATCH_BACKLOG,
+    # Enough capacity for one full batch in the handler and one waiting for it.
+    "batch-backlog-prefetch": replace(BATCH_BACKLOG, max_not_processed_factor=2),
+    # Same target backlog and no-op handler. Only the older, unsubscribed rows differ.
+    "backlog-single-queue": SINGLE_QUEUE_BACKLOG,
+    "backlog-competing-queue": replace(
+        SINGLE_QUEUE_BACKLOG, other_queue_messages=100_000
+    ),
     #
     # Four workers take turns gathering batches of up to 25 messages, with the same
     # 5,000 msg/s capacity as batch-backlog: how full the batches stay and how busy the
@@ -591,14 +622,53 @@ class Call(NamedTuple):
 @dataclass
 class Trace:
     fetched_at: float
-    published_at: float = math.nan
     started_at: float = math.inf
     finished_at: float = math.inf
     persisted_at: float = math.inf
 
 
 @dataclass
+class ArrivalCohort:
+    start: float
+    end: float
+    deadline: float
+    published: int = 0
+    waits: dict[int, float] = field(default_factory=dict)
+    started_before_cutoff: int = 0
+    finished: set[int] = field(default_factory=set)
+    last_finish: float = 0.0
+    drained: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def handler_started(self, message_id: int, published_at: float, now: float) -> None:
+        if (
+            self.start <= published_at < self.end
+            and now <= self.deadline
+            and message_id not in self.waits
+        ):
+            self.waits[message_id] = now - published_at
+            self.started_before_cutoff += now < self.end
+
+    def handler_finished(self, message_ids: list[int], now: float) -> None:
+        if now <= self.deadline:
+            for message_id in message_ids:
+                if message_id in self.waits and message_id not in self.finished:
+                    self.finished.add(message_id)
+                    self.last_finish = now
+            if self.published and len(self.finished) == self.published:
+                self.drained.set()
+
+    async def drain(self, published: int) -> None:
+        self.published = published
+        if len(self.finished) < published:
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(
+                    self.drained.wait(), timeout=self.deadline - time.perf_counter()
+                )
+
+
+@dataclass
 class Recording:
+    cohort: ArrivalCohort | None = None
     traces: dict[int, Trace] = field(default_factory=dict)
     fetches: list[Call] = field(default_factory=list)
     flushes: list[Call] = field(default_factory=list)
@@ -663,17 +733,22 @@ class Metrics:
     # Mean messages per handler call started in the window. Batch cases only.
     mean_batch_size: float = metric("avg batch", default=math.nan)
 
-    # Mean time from the start of the publish call that sent a message to the start of
-    # its handler, over messages whose handler started in the window. It includes the
-    # publish call itself. Arrival cases only.
-    mean_wait_ms: float = metric("wait ms", default=math.nan)
+    batch_sizes: dict[int, int] = field(default_factory=dict)
+
+    published: float = metric("published", default=math.nan)
+    waiting_at_cutoff: float = metric("waiting", default=math.nan)
+    unfinished_at_deadline: float = metric("unfinished", default=math.nan)
+    drain_ms: float = metric("drain ms", default=math.nan)
+    mean_wait_ms: float = metric("pub wait ms", default=math.nan)
 
     # 99th percentile of the times averaged in mean_wait_ms.
-    p99_wait_ms: float = metric("p99 ms", default=math.nan)
+    p99_wait_ms: float = metric("pub p99 ms", default=math.nan)
 
     def columns(self) -> dict[str, float]:
         return {
-            field.metadata["column"]: getattr(self, field.name) for field in fields(self)
+            field.metadata["column"]: getattr(self, field.name)
+            for field in fields(self)
+            if "column" in field.metadata
         }
 
 
@@ -739,9 +814,12 @@ class Workload:
         case = self._case
         traces = [self._recording.traces[message_id] for message_id in message_ids]
         started_at = time.perf_counter()
-        for trace, published in zip(traces, published_at, strict=True):
-            trace.published_at = published
+        cohort = self._recording.cohort
+        for trace in traces:
             trace.started_at = started_at
+        if cohort is not None:
+            for message_id, published in zip(message_ids, published_at, strict=True):
+                cohort.handler_started(message_id, published, started_at)
         try:
             factor = self._jitter()
             spin(case.handler_cpu * factor * len(message_ids))
@@ -758,10 +836,30 @@ class Workload:
             )
             for trace in traces:
                 trace.finished_at = stopped_at
-            self.finished_at.extend([stopped_at] * len(traces))
-            # Redelivered messages finish more than once.
-            if len(self.finished_at) >= case.messages:
-                self.all_finished.set()
+            if cohort is not None:
+                cohort.handler_finished(message_ids, stopped_at)
+            else:
+                self.finished_at.extend([stopped_at] * len(traces))
+                # Redelivered messages finish more than once.
+                if len(self.finished_at) >= case.messages:
+                    self.all_finished.set()
+
+
+async def seed_backlog(
+    publisher: SqlBroker, case: Case, client_kind: ClientKind, engine: AsyncEngine
+) -> None:
+    for queue, count in (
+        ("benchmark-other", case.other_queue_messages),
+        (QUEUE, case.messages),
+    ):
+        published_at = time.perf_counter()
+        for offset in range(0, count, PUBLISH_CHUNK_SIZE):
+            chunk_size = min(PUBLISH_CHUNK_SIZE, count - offset)
+            await publisher.publish_batch(*[published_at] * chunk_size, queue=queue)
+    if client_kind is ClientKind.REAL and engine.dialect.name == "postgresql":
+        # Give the planner the freshly seeded queue distribution before timing fetches.
+        async with engine.begin() as connection:
+            await connection.exec_driver_sql("ANALYZE benchmark_message")
 
 
 async def run_case(case: Case, client_kind: ClientKind, url: str) -> Metrics:
@@ -868,38 +966,54 @@ async def run_case(case: Case, client_kind: ClientKind, url: str) -> Metrics:
         return broker
 
     brokers = [await create_broker(engine) for engine in engines]
-    # Every broker's client reaches the same database or fake backlog.
-    publisher = brokers[0]
-    if case.arrival_rate:
-        publish: Callable[..., Awaitable[None]] = (
-            await start_publisher_process(case, url)
-            if client_kind is ClientKind.REAL
-            else functools.partial(publish_arrivals, publisher, case)
-        )
-        await asyncio.gather(*(broker.start() for broker in brokers))
-        started_at = time.perf_counter()
-        await asyncio.sleep(case.arrivals_delay)
-        publishing_at = time.perf_counter()
-        await publish(until=publishing_at + case.duration)
-        window = started_at + case.arrivals_warmup, publishing_at + 0.9 * case.duration
-    else:
-        published_at = time.perf_counter()
-        for offset in range(0, case.messages, PUBLISH_CHUNK_SIZE):
-            chunk_size = min(PUBLISH_CHUNK_SIZE, case.messages - offset)
-            await publisher.publish_batch(*[published_at] * chunk_size, queue=QUEUE)
-        await asyncio.gather(*(broker.start() for broker in brokers))
-        started_at = time.perf_counter()
-        await workload.all_finished.wait()
-        finished_at = workload.finished_at
-        window = (
-            started_at + case.backlog_warmup,
-            finished_at[len(finished_at) * 9 // 10],
-        )
-    await asyncio.gather(*(broker.stop() for broker in brokers))
+    try:
+        if case.arrival_rate:
+            window = await run_arrivals(case, client_kind, url, brokers, recording)
+        else:
+            await seed_backlog(brokers[0], case, client_kind, engines[0])
+            await asyncio.gather(*(broker.start() for broker in brokers))
+            started_at = time.perf_counter()
+            await workload.all_finished.wait()
+            finished_at = workload.finished_at
+            window = (
+                started_at + case.backlog_warmup,
+                finished_at[len(finished_at) * 9 // 10],
+            )
+    finally:
+        await asyncio.gather(*(broker.stop() for broker in brokers))
     return summarize(case, recording, *window)
 
 
-async def start_publisher_process(case: Case, url: str) -> Callable[..., Awaitable[None]]:
+async def run_arrivals(
+    case: Case,
+    client_kind: ClientKind,
+    url: str,
+    brokers: list[SqlBroker],
+    recording: Recording,
+) -> tuple[float, float]:
+    publish: Callable[[float, float, float], Awaitable[int]] = (
+        await start_publisher_process(case, url)
+        if client_kind is ClientKind.REAL
+        else functools.partial(publish_arrivals, brokers[0], case)
+    )
+    await asyncio.gather(*(broker.start() for broker in brokers))
+    started_at = time.perf_counter()
+    await asyncio.sleep(case.arrivals_delay)
+    publishing_at = time.perf_counter()
+    window = (
+        started_at + case.arrivals_warmup,
+        publishing_at + 0.9 * case.duration,
+    )
+    cohort = ArrivalCohort(*window, deadline=window[1] + case.drain_timeout)
+    recording.cohort = cohort
+    published = await publish(publishing_at, *window)
+    await cohort.drain(published)
+    return window
+
+
+async def start_publisher_process(
+    case: Case, url: str
+) -> Callable[[float, float, float], Awaitable[int]]:
     """Starts a process for publish_arrivals and returns a function that runs it there.
 
     Returns once the process has connected, which takes a second or two, so that
@@ -917,12 +1031,14 @@ async def start_publisher_process(case: Case, url: str) -> Callable[..., Awaitab
     child_connection.close()
     await asyncio.to_thread(connection.recv)
 
-    async def publish(*, until: float) -> None:
-        connection.send(until)
-        await asyncio.to_thread(process.join)
-        if process.exitcode:
-            message = f"the publisher process exited with code {process.exitcode}"
-            raise RuntimeError(message)
+    async def publish(start: float, window_start: float, window_end: float) -> int:
+        with connection:
+            connection.send((start, window_start, window_end))
+            await asyncio.to_thread(process.join)
+            if process.exitcode:
+                message = f"the publisher process exited with code {process.exitcode}"
+                raise RuntimeError(message)
+            return connection.recv()
 
     return publish
 
@@ -950,25 +1066,34 @@ async def publish_arrivals_when_asked(
         # Opens the connection that the publishes will use.
         await broker.ping(timeout=None)
         connection.send(None)
-        until = await asyncio.to_thread(connection.recv)
-        await publish_arrivals(broker, case, until=until)
+        schedule = await asyncio.to_thread(connection.recv)
+        connection.send(await publish_arrivals(broker, case, *schedule))
 
 
-async def publish_arrivals(broker: SqlBroker, case: Case, until: float) -> None:
-    arrivals = arrival_times(case, start=time.perf_counter())
-    next_arrival_at = next(arrivals)
+async def publish_arrivals(
+    broker: SqlBroker, case: Case, start: float, window_start: float, window_end: float
+) -> int:
+    until = start + case.duration
+    published = 0
+    arrivals = arrival_times(case, start=start, until=until)
+    next_arrival_at = next(arrivals, until)
     while next_arrival_at < until:
         await asyncio.sleep(next_arrival_at - time.perf_counter())
         now = time.perf_counter()
         # Arrivals that fell due while the previous publish was in flight go out together.
         due = 0
-        while next_arrival_at <= now:
+        while next_arrival_at <= now and next_arrival_at < until:
             due += 1
-            next_arrival_at = next(arrivals)
+            next_arrival_at = next(arrivals, until)
         await broker.publish_batch(*[now] * due, queue=QUEUE)
+        if window_start <= now < window_end:
+            published += due
+    # Sparse arrivals may end before the cutoff. Keep measuring idle polls until then.
+    await asyncio.sleep(max(0.0, window_end - time.perf_counter()))
+    return published
 
 
-def arrival_times(case: Case, start: float) -> Iterator[float]:
+def arrival_times(case: Case, start: float, until: float = math.inf) -> Iterator[float]:
     """Yields the arrival times of a Poisson process whose rate is redrawn every period.
 
     Each gap lasts until the rate integrated over it reaches a unit exponential sample,
@@ -976,17 +1101,24 @@ def arrival_times(case: Case, start: float) -> Iterator[float]:
     """
     source = random.Random(f"{case.seed}:arrivals")
     rate_jitter = jitter(case.arrival_jitter, f"{case.seed}:arrival-rate")
-    moment = period_end = start
-    rate = 0.0
-    while True:
-        remaining = source.expovariate(1)
-        while remaining >= rate * (period_end - moment):
+    phases = [(until, case.arrival_rate)]
+    if case.burst_rate is not None:
+        phases[:0] = [
+            (min(until, start + 0.6 * case.duration), case.arrival_rate),
+            (min(until, start + 0.9 * case.duration), case.burst_rate),
+        ]
+    moment = start
+    remaining = source.expovariate(1)
+    for phase_end, base_rate in phases:
+        while moment < phase_end:
+            period_end = min(moment + case.arrival_jitter_period, phase_end)
+            rate = base_rate * rate_jitter()
+            while remaining < rate * (period_end - moment):
+                moment += remaining / rate
+                yield moment
+                remaining = source.expovariate(1)
             remaining -= rate * (period_end - moment)
             moment = period_end
-            period_end += case.arrival_jitter_period
-            rate = case.arrival_rate * rate_jitter()
-        moment += remaining / rate
-        yield moment
 
 
 def mean(values: Iterable[float]) -> float:
@@ -1039,19 +1171,19 @@ def summarize(case: Case, recording: Recording, start: float, end: float) -> Met
         / case.brokers,
     )
     if case.batch:
-        metrics.mean_batch_size = mean(
-            call.size for call in handler_calls if in_window(call.started_at)
-        )
-    if case.arrival_rate:
-        waits = [
-            trace.started_at - trace.published_at
-            for trace in traces
-            if in_window(trace.started_at)
-        ]
-        metrics.mean_wait_ms = 1000 * mean(waits)
-        # Percentiles take at least two samples.
-        if len(waits) > 1:
-            metrics.p99_wait_ms = 1000 * statistics.quantiles(waits, n=100)[-1]
+        sizes = [call.size for call in handler_calls if in_window(call.started_at)]
+        metrics.mean_batch_size = mean(sizes)
+        metrics.batch_sizes = dict(sorted(collections.Counter(sizes).items()))
+    if (cohort := recording.cohort) is not None:
+        metrics.published = cohort.published
+        metrics.waiting_at_cutoff = cohort.published - cohort.started_before_cutoff
+        metrics.unfinished_at_deadline = cohort.published - len(cohort.finished)
+        if not metrics.unfinished_at_deadline:
+            metrics.drain_ms = 1000 * max(0.0, cohort.last_finish - end)
+        if cohort.published and len(cohort.waits) == cohort.published:
+            waits = sorted(cohort.waits.values())
+            metrics.mean_wait_ms = 1000 * statistics.fmean(waits)
+            metrics.p99_wait_ms = 1000 * waits[math.ceil(0.99 * len(waits)) - 1]
     return metrics
 
 
@@ -1064,7 +1196,9 @@ def format_row(label: str, cells: dict[str, str], label_width: int) -> str:
 def format_metric(column: str, value: float) -> str:
     if math.isnan(value):
         return "-"
-    return {"msg/s": "{:,.0f}", "util": "{:.0%}"}.get(column, "{:.1f}").format(value)
+    if column in {"msg/s", "published", "waiting", "unfinished"}:
+        return f"{value:,.0f}"
+    return f"{value:.0%}" if column == "util" else f"{value:.1f}"
 
 
 def format_diff(value: float, baseline: float | None) -> str:
@@ -1098,7 +1232,7 @@ class Results:
         ]
         return matches[-1] if matches else None
 
-    def save(self, name: str, case: Case, metrics: dict[str, float]) -> None:
+    def save(self, name: str, case: Case, result: Metrics) -> None:
         self._records = [
             record
             for record in self._records
@@ -1111,8 +1245,9 @@ class Results:
             "setup": self._setup(case),
             "metrics": {
                 column: None if math.isnan(value) else value
-                for column, value in metrics.items()
+                for column, value in result.columns().items()
             },
+            **({"batch_sizes": result.batch_sizes} if case.batch else {}),
         })
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._path.write_text(json.dumps(self._records, indent=2), encoding="utf-8")
@@ -1133,7 +1268,8 @@ async def run_cases(
     all_metrics: dict[str, dict[str, float]] = {}
     baselines: dict[str, dict[str, Any] | None] = {}
     for index, (name, case) in enumerate(cases.items()):
-        metrics = (await run_case(case, client_kind, url)).columns()
+        result = await run_case(case, client_kind, url)
+        metrics = result.columns()
         if index == 0:
             print(format_row("case", {column: column for column in metrics}, label_width))
         cells = {
@@ -1142,7 +1278,9 @@ async def run_cases(
         print(format_row(name, cells, label_width), flush=True)
         all_metrics[name] = metrics
         baselines[name] = results.baseline(name, case, compare)
-        results.save(name, case, metrics)
+        if case.batch:
+            print("  batch size -> handler calls", result.batch_sizes, flush=True)
+        results.save(name, case, result)
 
     print()
     if not any(baselines.values()):
@@ -1206,7 +1344,38 @@ def main(
     selected_cases = {
         name.value: replace(CASES[name.value], **overrides) for name in cases or CaseName
     }
-    for name, case in selected_cases.items():
+    for name, case in list(selected_cases.items()):
+        if not math.isfinite(case.drain_timeout) or case.drain_timeout < 0:
+            message = "must be finite and nonnegative"
+            raise typer.BadParameter(message, param_hint="--drain-timeout")
+        if not math.isfinite(case.arrival_rate) or case.arrival_rate < 0:
+            message = "must be finite and nonnegative"
+            raise typer.BadParameter(message, param_hint="--arrival-rate")
+        if case.arrival_rate and (
+            not math.isfinite(case.arrival_jitter_period)
+            or case.arrival_jitter_period <= 0
+        ):
+            message = "must be finite and positive"
+            raise typer.BadParameter(message, param_hint="--arrival-jitter-period")
+        if case.burst_rate is not None and (
+            not math.isfinite(case.burst_rate) or case.burst_rate <= 0
+        ):
+            message = "must be finite and positive"
+            raise typer.BadParameter(message, param_hint="--burst-rate")
+        if case.other_queue_messages < 0:
+            message = "must be nonnegative"
+            raise typer.BadParameter(message, param_hint="--other-queue-messages")
+        if (
+            not case.arrival_rate
+            and case.other_queue_messages
+            and client is ClientKind.FAKE
+        ):
+            if not cases and "other_queue_messages" not in overrides:
+                print(f"Skipping {name} (requires --client real).")
+                del selected_cases[name]
+                continue
+            message = "an unsubscribed backlog requires --client real"
+            raise typer.BadParameter(message, param_hint=name)
         publishing_end = case.arrivals_delay + 0.9 * case.duration
         if case.arrival_rate and not (
             case.arrivals_delay <= case.arrivals_warmup < publishing_end
