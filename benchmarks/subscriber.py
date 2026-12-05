@@ -94,22 +94,20 @@ from faststream import AckPolicy
 from sqlalchemy import (
     BigInteger,
     Column,
-    DateTime,
     Integer,
     Table,
     delete,
     insert,
     make_url,
 )
-from sqlalchemy.dialects import mysql
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from faststream_sqlbroker import (
     SqlBroker,
     SqlBrokerNotifyConfig,
     SqlBrokerSchemaConfig,
-    SqlBrokerSchemaType,
 )
+from faststream_sqlbroker.migrations import competing_consumers_v1
 from faststream_sqlbroker.sqlbroker.broker.registrator import (
     ACK_POLICY_DEFAULT,
     BATCH_DEFAULT,
@@ -138,7 +136,6 @@ from faststream_sqlbroker.sqlbroker.message import (
     SqlBrokerInnerMessage,
     SqlBrokerMessageState,
 )
-from faststream_sqlbroker.sqlbroker.schema import define_sqlbroker_schema
 
 QUEUE = "benchmark"
 PUBLISH_CHUNK_SIZE = 1000
@@ -151,18 +148,13 @@ SCHEMA = SqlBrokerSchemaConfig(
     message_table_name="benchmark_message",
     message_archive_table_name="benchmark_message_archive",
 )
-TABLES = define_sqlbroker_schema(config=SCHEMA).tables
-MESSAGE_TABLE = TABLES[SqlBrokerSchemaType.MESSAGE]
-MESSAGE_ARCHIVE_TABLE = TABLES[SqlBrokerSchemaType.MESSAGE_ARCHIVE]
-# SQLite autoincrements only INTEGER primary keys, and MySQL rounds DATETIME to whole
-# seconds, which would hold back messages published less than half a second ago.
-MESSAGE_TABLE.c.id.type = BigInteger().with_variant(Integer, "sqlite")
-for column in MESSAGE_TABLE.columns:
-    if isinstance(column.type, DateTime):
-        column.type = DateTime().with_variant(mysql.DATETIME(fsp=6), "mysql")
+METADATA = competing_consumers_v1(
+    message_table_name=SCHEMA.message_table_name,
+    message_archive_table_name=SCHEMA.message_archive_table_name,
+)
 WORK_TABLE = Table(
     "benchmark_work",
-    MESSAGE_TABLE.metadata,
+    METADATA,
     Column("id", Integer, primary_key=True),
     Column("message_id", BigInteger, nullable=False),
 )
@@ -868,10 +860,9 @@ async def run_case(case: Case, client_kind: ClientKind, url: str) -> Metrics:
         create_async_engine(url, pool_size=case.workers + 5) for _ in range(case.brokers)
     ]
     async with engines[0].begin() as connection:
-        await connection.run_sync(MESSAGE_TABLE.metadata.create_all)
-        await connection.execute(delete(MESSAGE_TABLE))
-        await connection.execute(delete(MESSAGE_ARCHIVE_TABLE))
-        await connection.execute(delete(WORK_TABLE))
+        await connection.run_sync(METADATA.create_all)
+        for table in METADATA.tables.values():
+            await connection.execute(delete(table))
 
     recording = Recording()
     notify = (

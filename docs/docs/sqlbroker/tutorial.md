@@ -37,7 +37,23 @@ The [competing consumers](https://www.enterpriseintegrationpatterns.com/patterns
 
 ## Database Tables
 
-The `COMPETING_CONSUMERS` variant (version `1`) uses up to two tables — `message` (active messages) and `message_archive` (acked/rejected messages). These settings are grouped under the broker's `schema` parameter via `SqlBrokerSchemaConfig`. Set `message_archive_table_name=None` there to omit using archiving on success and [DLQ](../sqlbroker/design.md#dead-letter-queue){.internal-link}. You can customize the tables to your liking (partition them, add indices, specify more specific data types like `JSONB`, etc.) as long as they generally conform to the selected schema definition. Schema check is done on startup if the broker's `validate_schema_on_start` is `True`.
+The competing-consumer schema stores active messages in `message` and acknowledged or rejected messages in `message_archive`. Match the table names in your migration and broker's `SqlBrokerSchemaConfig` argument. Set `message_archive_table_name=None` to omit the archive and [dead-letter queue](../sqlbroker/design.md#dead-letter-queue){.internal-link}. You can customize the tables, including their indexes and partitioning, as long as they have the required columns with compatible types. The broker checks this at startup by default.
+
+### Initial Alembic migration
+
+Both tables store the five uppercase message states in a `VARCHAR(9)` column with a table-local `CHECK` constraint.
+
+#### Use the versioned callable
+
+For a given dialect and arguments, `competing_consumers_v1()` produces the same schema across releases. Keep the names literal in the revision.
+
+```python linenums="1"
+{!> docs_src/sqlbroker/tables_callable.py !}
+```
+
+#### Spell out the schema in the revision
+
+Alternatively, copy this definition for a standalone revision. Set the table names at the top. Index names follow automatically. Omit the archive table if archiving is disabled.
 
 ```python linenums="1"
 {!> docs_src/sqlbroker/tables.py !}

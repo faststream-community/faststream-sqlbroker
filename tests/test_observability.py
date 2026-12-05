@@ -6,6 +6,10 @@ from prometheus_client import CollectorRegistry
 from sqlalchemy import insert
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from faststream_sqlbroker.sqlbroker._schema import (
+    SqlBrokerSchemaType,
+    define_sqlbroker_schema,
+)
 from faststream_sqlbroker.sqlbroker.broker.broker import SqlBroker
 from faststream_sqlbroker.sqlbroker.message import SqlBrokerMessageState
 from faststream_sqlbroker.sqlbroker.observability import (
@@ -15,12 +19,9 @@ from faststream_sqlbroker.sqlbroker.observability import (
     SqlBrokerStateMetricsConfig,
     SqlBrokerStateSampler,
     SqlBrokerStateSnapshot,
+    load_state_snapshot,
 )
-from faststream_sqlbroker.sqlbroker.schema import (
-    SqlBrokerSchemaConfig,
-    SqlBrokerSchemaType,
-    define_sqlbroker_schema,
-)
+from faststream_sqlbroker.sqlbroker.schema import SqlBrokerSchemaConfig
 
 
 def _sample(registry: CollectorRegistry, name: str, labels: dict[str, str]) -> float:
@@ -89,6 +90,16 @@ async def test_snapshot_and_sampler_populate_persisted_state(
                 "archived_at": now,
             },
         )
+        snapshot = await load_state_snapshot(
+            connection,
+            schema=SqlBrokerSchemaConfig(message_archive_table_name=None),
+            queues=("orders",),
+        )
+        assert {summary.state for summary in snapshot.messages} == {
+            SqlBrokerMessageState.PUBLISHED,
+            SqlBrokerMessageState.FETCHED,
+        }
+        assert snapshot.archived_messages == ()
 
     registry = CollectorRegistry()
     sampler = SqlBrokerStateSampler(

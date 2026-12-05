@@ -178,6 +178,7 @@ async def recreate_tables(engine: AsyncEngine) -> None:
         ),
         Column("last_attempt_at", timestamp_type),
         Column("acquired_at", timestamp_type),
+        sqlite_autoincrement=True,
     )
 
     message_archive = Table(  # noqa: F841

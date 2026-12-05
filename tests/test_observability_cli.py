@@ -12,13 +12,13 @@ from sqlalchemy import insert
 from sqlalchemy.ext.asyncio import AsyncEngine
 from typer.testing import CliRunner
 
-from faststream_sqlbroker.sqlbroker.message import SqlBrokerMessageState
-from faststream_sqlbroker.sqlbroker.observability import cli as cli_module
-from faststream_sqlbroker.sqlbroker.schema import (
-    SqlBrokerSchemaConfig,
+from faststream_sqlbroker.sqlbroker._schema import (
     SqlBrokerSchemaType,
     define_sqlbroker_schema,
 )
+from faststream_sqlbroker.sqlbroker.message import SqlBrokerMessageState
+from faststream_sqlbroker.sqlbroker.observability import cli as cli_module
+from faststream_sqlbroker.sqlbroker.schema import SqlBrokerSchemaConfig
 
 runner = CliRunner()
 

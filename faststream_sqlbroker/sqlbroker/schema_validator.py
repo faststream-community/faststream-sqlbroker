@@ -24,7 +24,7 @@ from sqlalchemy.types import (
 if TYPE_CHECKING:
     from sqlalchemy import Connection
 
-    from faststream_sqlbroker.sqlbroker.schema import SqlBrokerSchemaDefinition
+    from faststream_sqlbroker.sqlbroker._schema import SqlBrokerSchemaDefinition
 
 
 _INTEGER_TYPES: tuple[type[Any], ...] = (BigInteger, SmallInteger, Integer)
@@ -40,7 +40,7 @@ class SchemaValidator:
         "queue": _STRING_TYPES,
         "headers": _JSON_TYPES,
         "payload": _BINARY_TYPES,
-        "state": (Enum,),
+        "state": (Enum, String, Text, VARCHAR),
         "attempts_count": _INTEGER_TYPES,
         "deliveries_count": _INTEGER_TYPES,
         "created_at": _DATETIME_TYPES,
@@ -61,7 +61,6 @@ class SchemaValidator:
 
     def __call__(self, connection: Connection) -> list[str]:
         insp = inspect(connection)
-        dialect_name = connection.dialect.name
         errors: list[str] = []
 
         for table_def in self._tables:
@@ -81,9 +80,7 @@ class SchemaValidator:
                 if col_name not in db_columns:
                     continue
                 db_type = db_columns[col_name]
-                if not self._types_compatible(
-                    col_name, expected_type, db_type, dialect_name
-                ):
+                if not self._types_compatible(col_name, expected_type, db_type):
                     expected_type_names = ", ".join(
                         self._get_allowed_type_names(col_name, expected_type)
                     )
@@ -99,23 +96,17 @@ class SchemaValidator:
         column_name: str,
         expected: Any,
         actual: Any,
-        dialect_name: str,
     ) -> bool:
         if isinstance(expected, TypeDecorator):
             expected = expected.impl
 
-        if isinstance(expected, Enum) and isinstance(actual, Enum):
-            return set(expected.enums) == set(actual.enums)
-
-        if (
-            isinstance(expected, Enum)
-            and dialect_name == "sqlite"
-            and isinstance(actual, _STRING_TYPES)
-        ):
-            # SQLite has no native Enum; it stores Enum as VARCHAR
-            return True
-
-        if isinstance(expected, Enum) or isinstance(actual, Enum):
+        if isinstance(expected, Enum):
+            if isinstance(actual, Enum):
+                return set(expected.enums) == set(actual.enums)
+            return isinstance(actual, _STRING_TYPES) and (
+                actual.length is None or actual.length >= expected.length
+            )
+        if isinstance(actual, Enum):
             return False
 
         allowed_types = self._ALLOWED_TYPES_BY_COLUMN.get(column_name)

@@ -116,8 +116,8 @@ Notifications are hints. A subscriber fetches only when it has capacity for more
           message
         WHERE
           (
-            message.state = $4::sqlbrokermessagestate
-            OR message.state = $5::sqlbrokermessagestate
+            message.state = $4
+            OR message.state = $5
           )
           AND message.next_attempt_at <= $6::TIMESTAMP WITHOUT TIME ZONE
           AND (
@@ -134,7 +134,7 @@ Notifications are hints. A subscriber fetches only when it has capacity for more
       updated AS (
         UPDATE message
         SET
-          state = $1::sqlbrokermessagestate,
+          state = $1,
           deliveries_count = (message.deliveries_count + $2::BIGINT),
           acquired_at = $3::TIMESTAMP WITHOUT TIME ZONE
         WHERE
@@ -277,7 +277,7 @@ When `retain_in_archive_on_ack` (for `ACKED` messages) or `retain_in_archive_on_
         $2::VARCHAR,
         $3::JSON,
         $4::BYTEA,
-        $5::sqlbrokermessagestate,
+        $5,
         $6::BIGINT,
         $7::BIGINT,
         $8::TIMESTAMP WITHOUT TIME ZONE,
@@ -364,7 +364,7 @@ When `retain_in_archive_on_ack` (for `ACKED` messages) or `retain_in_archive_on_
     ```sql linenums="1"
     UPDATE message
     SET
-      state = $1::sqlbrokermessagestate,
+      state = $1,
       attempts_count = $2::BIGINT,
       deliveries_count = $3::BIGINT,
       first_attempt_at = $4::TIMESTAMP WITHOUT TIME ZONE,
@@ -413,7 +413,7 @@ Note that for bulk updates the arguments are sent in a batch in a single network
     ```sql linenums="1"
     UPDATE message
     SET
-      state = $1::sqlbrokermessagestate,
+      state = $1,
       next_attempt_at = $2::TIMESTAMP WITHOUT TIME ZONE,
       acquired_at = $3::TIMESTAMP WITHOUT TIME ZONE
     WHERE
@@ -423,7 +423,7 @@ Note that for bulk updates the arguments are sent in a batch in a single network
         FROM
           message
         WHERE
-          message.state = $4::sqlbrokermessagestate
+          message.state = $4
           AND message.acquired_at < $5::TIMESTAMP WITHOUT TIME ZONE
       )
     ```

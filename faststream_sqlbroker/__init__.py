@@ -11,7 +11,6 @@ from .sqlbroker import (
     SqlBrokerRoute,
     SqlBrokerRouter,
     SqlBrokerSchemaConfig,
-    SqlBrokerSchemaType,
     SqlBrokerSchemaVariant,
     TestApp,
 )
@@ -47,7 +46,6 @@ __all__ = (
     "SqlBrokerRoute",
     "SqlBrokerRouter",
     "SqlBrokerSchemaConfig",
-    "SqlBrokerSchemaType",
     "SqlBrokerSchemaVariant",
     "TestApp",
 )

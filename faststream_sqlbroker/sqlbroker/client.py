@@ -25,6 +25,7 @@ from sqlalchemy.dialects.postgresql import (
 from sqlalchemy.dialects.sqlite import insert as insert_sqlite
 from typing_extensions import override
 
+from faststream_sqlbroker.sqlbroker import _schema
 from faststream_sqlbroker.sqlbroker.message import (
     SqlBrokerInnerMessage,
     SqlBrokerMessageState,
@@ -33,12 +34,6 @@ from faststream_sqlbroker.sqlbroker.notify import (
     SqlBrokerNotifier,
     SqlBrokerPostgresNotifier,
 )
-from faststream_sqlbroker.sqlbroker.schema import (
-    SqlBrokerSchemaConfig,
-    SqlBrokerSchemaDefinition,
-    SqlBrokerSchemaType,
-    define_sqlbroker_schema,
-)
 from faststream_sqlbroker.sqlbroker.schema_validator import SchemaValidator
 
 if TYPE_CHECKING:
@@ -46,6 +41,8 @@ if TYPE_CHECKING:
 
     from sqlalchemy import Executable, Insert, Select, Table, Update
     from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+
+    from faststream_sqlbroker.sqlbroker.schema import SqlBrokerSchemaConfig
 
     EnqueueItem = tuple[bytes, str, dict[str, str] | None, datetime | None]
     ExecuteParameters = Mapping[str, Any] | Sequence[Mapping[str, Any]]
@@ -60,12 +57,12 @@ class SqlBrokerBaseClient(ABC):
         self,
         engine: AsyncEngine,
         *,
-        schema: SqlBrokerSchemaDefinition,
+        schema: _schema.SqlBrokerSchemaDefinition,
     ) -> None:
         self._engine = engine
-        self._message_table = schema.tables[SqlBrokerSchemaType.MESSAGE]
+        self._message_table = schema.tables[_schema.SqlBrokerSchemaType.MESSAGE]
         self._message_archive_table = schema.get_table(
-            SqlBrokerSchemaType.MESSAGE_ARCHIVE
+            _schema.SqlBrokerSchemaType.MESSAGE_ARCHIVE
         )
         self._schema_validator = SchemaValidator(schema=schema)
         self._notifier = SqlBrokerNotifier()
@@ -290,7 +287,7 @@ class SqlBrokerPostgresClient(SqlBrokerBaseClient):
         self,
         engine: AsyncEngine,
         *,
-        schema: SqlBrokerSchemaDefinition,
+        schema: _schema.SqlBrokerSchemaDefinition,
         notify: bool = False,
     ) -> None:
         super().__init__(engine, schema=schema)
@@ -429,7 +426,7 @@ def create_sqlbroker_client(
     schema: SqlBrokerSchemaConfig,
     notify: bool = False,
 ) -> SqlBrokerBaseClient:
-    schema_definition = define_sqlbroker_schema(config=schema)
+    schema_definition = _schema.define_sqlbroker_schema(config=schema)
     match engine.dialect.name.lower():
         case "postgresql":
             return SqlBrokerPostgresClient(

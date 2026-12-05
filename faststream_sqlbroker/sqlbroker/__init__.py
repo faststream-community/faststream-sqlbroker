@@ -12,7 +12,6 @@ try:
     from .schema import (
         SqlBrokerCompetingConsumersSchemaVersion,
         SqlBrokerSchemaConfig,
-        SqlBrokerSchemaType,
         SqlBrokerSchemaVariant,
     )
 
@@ -37,7 +36,6 @@ __all__ = (
     "SqlBrokerRoute",
     "SqlBrokerRouter",
     "SqlBrokerSchemaConfig",
-    "SqlBrokerSchemaType",
     "SqlBrokerSchemaVariant",
     "TestApp",
 )
