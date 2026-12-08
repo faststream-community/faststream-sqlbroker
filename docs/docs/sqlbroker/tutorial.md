@@ -287,7 +287,7 @@ Automatic outcomes via [`ack_policy`](#automatic-via-ackpolicy){.internal-link} 
 
 ### Fetching messages
 
-The subscriber aims to start a refill with just enough messages queued to keep workers busy until the next fetch completes. It estimates this refill threshold from recent per-message processing times and the durations of fetches and flushes.
+The subscriber aims to start a refill with just enough messages queued to keep workers busy until the refill completes. It estimates this refill threshold from recent per-message processing times and the durations of fetches and flushes.
 
 A full fetch suggests a backlog, so the subscriber polls again as soon as it needs a refill and has capacity. After a partial fetch, it uses the observed publication rate to estimate when enough messages will be ready for the next fetch. Empty fetches trigger exponential backoff.
 
