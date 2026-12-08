@@ -2,9 +2,9 @@ from abc import abstractmethod
 from typing import TYPE_CHECKING, Any, Optional, cast
 
 from faststream._internal.endpoint.utils import ParserComposition
+from faststream._internal.parser import DefaultCodec
 from faststream._internal.producer import ProducerProto
 from faststream.exceptions import FeatureNotSupportedException
-from faststream.message.utils import encode_message
 from sqlalchemy.ext.asyncio import AsyncEngine
 from typing_extensions import override
 
@@ -57,6 +57,7 @@ class SqlBrokerProducer(SqlBrokerProducerProto):
         config: "SqlBrokerConfig",
     ) -> None:
         self.config = config
+        self.codec = DefaultCodec()
 
         self.serializer: SerializerProto | None = None
 
@@ -73,7 +74,7 @@ class SqlBrokerProducer(SqlBrokerProducerProto):
 
     @override
     async def publish(self, cmd: "SqlBrokerPublishCommand") -> None:
-        payload, content_type = encode_message(cmd.body, self.serializer)
+        payload, content_type = await self.codec.encode(cmd.body, self.serializer)
 
         headers_to_send = {
             **({"content-type": content_type} if content_type else {}),
@@ -92,7 +93,7 @@ class SqlBrokerProducer(SqlBrokerProducerProto):
     async def publish_batch(self, cmd: "SqlBrokerPublishCommand") -> None:
         items: list[tuple[bytes, str, dict[str, str], datetime | None]] = []
         for index, body in enumerate(cmd.batch_bodies):
-            payload, content_type = encode_message(body, self.serializer)
+            payload, content_type = await self.codec.encode(body, self.serializer)
             headers = {
                 **({"content-type": content_type} if content_type else {}),
                 **cmd.headers_to_publish_for(index),

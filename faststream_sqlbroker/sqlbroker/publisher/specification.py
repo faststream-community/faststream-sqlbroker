@@ -19,6 +19,12 @@ class SqlBrokerPublisherSpecification(
     def get_schema(self) -> dict[str, PublisherSpec]:
         self.get_payloads()
 
+        # FastStream 0.7.6 added the broker address to publisher specifications.
+        address = (
+            {"address": f"{self._outer_config.prefix}{self.config.queue}"}
+            if "address" in PublisherSpec.__dataclass_fields__
+            else {}
+        )
         return {
             self.name: PublisherSpec(
                 description=self.config.description_,
@@ -30,5 +36,6 @@ class SqlBrokerPublisherSpecification(
                     bindings=None,
                 ),
                 bindings=None,
+                **address,
             ),
         }

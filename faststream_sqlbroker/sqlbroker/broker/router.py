@@ -388,7 +388,7 @@ class SqlBrokerRouter(
             handlers=handlers,
             config=SqlBrokerConfig(
                 broker_middlewares=middlewares,
-                broker_dependencies=dependencies,
+                broker_dependencies=tuple(dependencies),
                 broker_parser=parser,
                 broker_decoder=decoder,
                 include_in_schema=include_in_schema,

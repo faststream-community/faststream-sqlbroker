@@ -284,7 +284,7 @@ class SqlBrokerRegistrator(Registrator[SqlBrokerInnerMessage, SqlBrokerConfig]):
         subscriber.add_call(
             parser_=parser,
             decoder_=decoder,
-            dependencies_=dependencies,
+            dependencies_=tuple(dependencies),
         )
 
         return subscriber

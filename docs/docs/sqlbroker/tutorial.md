@@ -289,7 +289,7 @@ Automatic outcomes via [`ack_policy`](#automatic-via-ackpolicy){.internal-link} 
 
 The subscriber aims to start a refill with just enough messages queued to keep workers busy until the next fetch completes. It estimates this refill threshold from recent per-message processing times and the durations of fetches and flushes.
 
-A full fetch suggests a backlog, so the subscriber polls again as soon as it needs a refill and has capacity. After a partial fetch, it uses the observed publication rate to estimate when enough messages will be ready for the next fetch. Empty polls trigger exponential backoff.
+A full fetch suggests a backlog, so the subscriber polls again as soon as it needs a refill and has capacity. After a partial fetch, it uses the observed publication rate to estimate when enough messages will be ready for the next fetch. Empty fetches trigger exponential backoff.
 
 ### Flushing outcomes
 
@@ -299,13 +299,17 @@ The subscriber flushes when enough outcomes have accumulated, when it needs to f
 
 With PostgreSQL and `asyncpg`, set `notify=SqlBrokerNotifyConfig()` on the broker to wake subscribers when a publish commits. A notification can bring a fetch forward when there is demand for a refill.
 
-Set `notifications_max_fetch_interval` on the subscriber to poll idle queues less often while the listener is healthy. These polls catch missed notifications. If the listener disconnects, subscribers resume their normal polling schedule.
+#### Latency and throughput
+
+On a mostly idle queue, notifications let subscribers poll less often and still wake promptly when a message arrives. On a busy queue, flow control schedules refills before workers run out of messages, so waking the subscriber earlier rarely helps. With many concurrent publishers, `NOTIFY` can significantly reduce the publish rate and overall throughput because notifying transactions compete for the same lock at commit, even across different channels. See [LISTEN/NOTIFY performance in PostgreSQL](https://blog.wentland.io/blog/listen-notify-performance-postgresql/){.external-link target="_blank"}.
 
 #### `SqlBrokerNotifyConfig` parameters
 
 - **`publish`** (default: `True`) — Send notifications when the broker publishes messages, returns them on shutdown, or releases stuck messages.
 - **`listen`** (default: `True`) — Listen for notifications on this broker's subscriber queues. Requires `asyncpg`.
 - **`listen_dsn`** (default: `None`) — SQLAlchemy URL for the listener's dedicated connection. `None` uses the broker engine's connection settings.
+
+Set `notifications_max_fetch_interval` on the subscriber to poll idle queues less often while the listener is healthy (these polls catch missed notifications).
 
 ## Transactional outbox
 

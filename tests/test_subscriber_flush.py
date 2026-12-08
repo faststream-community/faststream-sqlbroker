@@ -32,6 +32,7 @@ def flush_subscriber(engine, monkeypatch: pytest.MonkeyPatch) -> SqlBrokerSubscr
         max_not_persisted_factor=1,
         min_flush_interval=0,
         max_flush_interval=60,
+        _default_refill_threshold_to_worker_count_factor=1,
     )
     monkeypatch.setattr(usecase, "time", SimpleNamespace(monotonic=lambda: 100.0))
 

@@ -679,7 +679,7 @@ class SqlBrokerSubscriber(
         message: "StreamMessage[SqlBrokerInnerMessage]",
     ) -> Iterable["PublisherProto"]:
         return ()
-    
+
     def _create_stop_task(self) -> None:
         task = asyncio.create_task(self.stop())
         self._referenced_tasks.add(task)
@@ -948,8 +948,7 @@ class SqlBrokerSubscriber(
 
             self.next_fetch_at = completed_at + interval
             self.next_fetch_at = min(
-                self.next_fetch_at,
-                self._get_next_reaction_at(completed_at)
+                self.next_fetch_at, self._get_next_reaction_at(completed_at)
             )
 
         def _update_reaction_delay(self, received_count: int) -> None:
@@ -958,9 +957,12 @@ class SqlBrokerSubscriber(
             and fetches that return messages reset it.
             """
             notified = (
-                self._notifications_due_at_fetch_start_count > self._notifications_covered_by_fetch_count
+                self._notifications_due_at_fetch_start_count
+                > self._notifications_covered_by_fetch_count
             )
-            self._notifications_covered_by_fetch_count = self._notifications_due_at_fetch_start_count
+            self._notifications_covered_by_fetch_count = (
+                self._notifications_due_at_fetch_start_count
+            )
             if received_count > 0:
                 self._reaction_delay = 0.0
             elif notified:
@@ -985,8 +987,7 @@ class SqlBrokerSubscriber(
             delay has passed, but no sooner than min_interval after the last fetch.
             """
             not_covered_notifications_count = (
-                self._notifications_due_count
-                - self._notifications_covered_by_fetch_count
+                self._notifications_due_count - self._notifications_covered_by_fetch_count
             )
             if not_covered_notifications_count <= 0 and not self._scheduled_notifications:
                 return float("inf")
@@ -998,12 +999,16 @@ class SqlBrokerSubscriber(
             min_interval_passed_at = self._last_completed_at + self._min_interval
             return max(now, min_interval_passed_at, reaction_at)
 
-        def _fetch_size_reached_at(self, now: float, not_covered_notifications_count: int) -> float:
+        def _fetch_size_reached_at(
+            self, now: float, not_covered_notifications_count: int
+        ) -> float:
             """
             When not covered plus scheduled notifications add up to min_expected_fetch_size
             messages.
             """
-            missing_count = self._min_expected_fetch_size - not_covered_notifications_count
+            missing_count = (
+                self._min_expected_fetch_size - not_covered_notifications_count
+            )
             if missing_count <= 0:
                 return now
             # visits the scheduled notifications in due order by expanding only the

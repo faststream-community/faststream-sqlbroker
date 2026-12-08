@@ -17,7 +17,7 @@ from faststream_sqlbroker.sqlbroker.annotations import (
 from faststream_sqlbroker.sqlbroker.message import SqlBrokerMessageState
 from faststream_sqlbroker.sqlbroker.retry import ConstantRetryStrategy
 from tests.basic import SqlBrokerTestcaseConfig
-from tests.helpers import as_datetime
+from tests.helpers import as_datetime, wait_for_message_count
 
 
 @pytest.mark.connected()
@@ -373,10 +373,9 @@ class TestConsumeAckPolicy(SqlBrokerTestcaseConfig):
         self,
         engine: AsyncEngine,
         recreate_tables: None,
-        event: asyncio.Event,
     ) -> None:
         async with self.get_broker(engine=engine) as broker:
-            attempted = []
+            attempts = 0
 
             @broker.subscriber(
                 queues=["default1"],
@@ -394,17 +393,17 @@ class TestConsumeAckPolicy(SqlBrokerTestcaseConfig):
                 max_deliveries=20,
                 ack_policy=AckPolicy.NACK_ON_ERROR,
             )
-            async def handler(msg: Any) -> None:
-                nonlocal attempted
-                attempted.append(msg)
+            async def handler(msg: SqlBrokerMessageAnnotation) -> None:
+                nonlocal attempts
                 await msg.nack()
+                attempts += 1
 
             await broker.publish({"message": "hello1"}, queue="default1")
             await broker.start()
 
-            await asyncio.sleep(0.5)
+            await wait_for_message_count(engine, count=0)
 
-            assert len(attempted) == 3
+            assert attempts == 3
 
             async with engine.begin() as conn:
                 result = await conn.execute(text("SELECT * FROM message_archive;"))

@@ -100,7 +100,7 @@ class SqlBroker(
             ),
             # subscriber args
             graceful_timeout=graceful_timeout,
-            broker_dependencies=dependencies,
+            broker_dependencies=tuple(dependencies),
             extra_context={
                 "broker": self,
             },

@@ -37,7 +37,7 @@ from faststream_sqlbroker.sqlbroker.message import (
 from faststream_sqlbroker.sqlbroker.retry import ConstantRetryStrategy, NoRetryStrategy
 from tests.basic import SqlBrokerTestcaseConfig
 from tests.brokers.base.consume import BrokerRealConsumeTestcase
-from tests.helpers import as_datetime
+from tests.helpers import as_datetime, wait_for_message_count
 
 
 @pytest.mark.connected()
@@ -427,7 +427,6 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         self,
         engine: AsyncEngine,
         recreate_tables: None,
-        event: asyncio.Event,
         broker: SqlBroker,
         retain_in_archive_on_reject: bool,
     ) -> None:
@@ -458,7 +457,7 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
         await broker.publish({"message": "hello1"}, queue="default1")
         await broker.start()
 
-        await asyncio.sleep(0.5)
+        await wait_for_message_count(engine, count=0)
 
         assert len(attempted) == 3
 
@@ -816,8 +815,8 @@ class TestConsume(SqlBrokerTestcaseConfig, BrokerRealConsumeTestcase):
             assert as_datetime(result["created_at"]) < datetime.now(
                 tz=timezone.utc
             ).replace(tzinfo=None)
-            assert result["first_attempt_at"] == None
-            assert result["last_attempt_at"] == None
+            assert result["first_attempt_at"] is None
+            assert result["last_attempt_at"] is None
             assert as_datetime(result["next_attempt_at"]) <= as_datetime(
                 datetime.now(tz=timezone.utc).replace(tzinfo=None)
             )
@@ -2789,7 +2788,7 @@ async def _sigkill_broker_after_processing(
     )
     process.start()
     try:
-        await _wait_for_message_state_count(
+        await wait_for_message_count(
             engine,
             state=SqlBrokerMessageState.FETCHED,
             count=count,
@@ -2836,24 +2835,3 @@ async def _broker_consume_forever(database_url: str) -> None:
         await asyncio.Event().wait()
     finally:
         await engine.dispose()
-
-
-async def _wait_for_message_state_count(
-    engine: AsyncEngine,
-    *,
-    state: SqlBrokerMessageState,
-    count: int,
-    timeout: float = 5,
-) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        async with engine.begin() as conn:
-            result = await conn.execute(
-                text("SELECT COUNT(*) FROM message WHERE state = :state"),
-                {"state": state.name},
-            )
-            if result.scalar_one() == count:
-                return
-        await asyncio.sleep(0.05)
-    msg = f"Timed out waiting for {count} message(s) in state {state.name}"
-    raise AssertionError(msg)
