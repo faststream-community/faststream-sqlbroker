@@ -49,6 +49,7 @@ class LogicPublisher(PublisherUsecase):
             message,
             queue=queue or self.queue,
             headers=self.headers | (headers or {}),
+            correlation_id=correlation_id or self._outer_config.id_generator(),
             next_attempt_at=next_attempt_at,
             connection=connection,
         )
@@ -75,6 +76,7 @@ class LogicPublisher(PublisherUsecase):
             *messages,
             queue=queue or self.queue,
             headers=self.headers | (headers or {}),
+            correlation_id=correlation_id or self._outer_config.id_generator(),
             next_attempt_at=next_attempt_at,
             connection=connection,
         )

@@ -25,11 +25,11 @@ from tests.basic import SqlBrokerTestcaseConfig
 
 
 class WrongSqlBrokerMessageState(str, enum.Enum):
-    PENDING = "PENDING"
-    PROCESSING = "PROCESSING"
-    COMPLETED_FOREVER = "COMPLETED"
-    RETRYABLE = "RETRYABLE"
-    FAILED = "FAILED"
+    PUBLISHED = "PUBLISHED"
+    FETCHED = "FETCHED"
+    ACKED_FOREVER = "ACKED"
+    NACKED = "NACKED"
+    REJECTED = "REJECTED"
 
 
 @pytest.mark.connected()

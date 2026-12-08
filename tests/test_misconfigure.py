@@ -7,7 +7,7 @@ from faststream import AckPolicy
 from faststream.exceptions import SetupError
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from faststream_sqlbroker.sqlbroker import SqlBroker
+from faststream_sqlbroker.sqlbroker import SqlBroker, SqlBrokerNotifyConfig
 from faststream_sqlbroker.sqlbroker.broker.router import SqlBrokerRoute, SqlBrokerRouter
 from faststream_sqlbroker.sqlbroker.retry import ConstantRetryStrategy, NoRetryStrategy
 from faststream_sqlbroker.sqlbroker.schema import (
@@ -38,8 +38,8 @@ async def test_subscriber_defaults(broker: SqlBroker) -> None:
         subscriber = broker.subscriber(
             queues=["test"],
             max_fetch_interval=1.0,
-            fetch_batch_size=10,
-            flush_interval=0.1,
+            fetch_size=10,
+            max_flush_interval=0.1,
         )
 
     assert isinstance(subscriber.config.retry_strategy, NoRetryStrategy)
@@ -47,8 +47,19 @@ async def test_subscriber_defaults(broker: SqlBroker) -> None:
     assert subscriber.config.ack_policy is AckPolicy.REJECT_ON_ERROR
     assert subscriber.config.max_not_processed_factor == 1.5
     assert subscriber.config.max_not_persisted_factor == 2.0
-    assert subscriber.config.min_fetch_interval == 1.0
+    assert subscriber.config.min_fetch_interval is None
+    assert subscriber.config.notifications_max_fetch_interval is None
+    assert subscriber.config._fetch_backoff_seed == 0.01
+    assert subscriber.config._fetch_backoff_factor == 2
+    assert subscriber.config._publication_rate_stale_after_factor == 4
+    assert subscriber.config._publication_rate_half_life_factor == 1
+    assert subscriber.config._min_expected_fetch_size == 1
+    assert subscriber.config._fetch_interval_headroom_factor == 1.5
+    assert subscriber.config._latency_averaging_window == 20
+    assert subscriber.config._refill_threshold_margin == 0
+    assert subscriber.config._min_refill_target_to_threshold_factor == 2
     assert subscriber.config.max_deliveries is None
+    assert subscriber.config._max_flushable_count_to_fetch_size_factor == 1
     assert subscriber.config.release_stuck_interval == 60
     assert subscriber.config.release_stuck_timeout == 60 * 10
     assert caught == []
@@ -61,8 +72,8 @@ async def test_batch_subscriber_defaults(
     subscriber = broker.subscriber(
         queues=["test"],
         max_fetch_interval=1.0,
-        fetch_batch_size=10,
-        flush_interval=0.1,
+        fetch_size=10,
+        max_flush_interval=0.1,
         batch=True,
     )
 
@@ -81,9 +92,9 @@ async def test_warn_on_max_deliveries(broker: SqlBroker) -> None:
             retry_strategy=NoRetryStrategy(),
             max_fetch_interval=1.0,
             min_fetch_interval=0.1,
-            fetch_batch_size=10,
+            fetch_size=10,
             max_not_processed_factor=1.0,
-            flush_interval=0.1,
+            max_flush_interval=0.1,
             release_stuck_interval=10.0,
             release_stuck_timeout=10.0,
             max_deliveries=3,
@@ -106,9 +117,9 @@ async def test_warn_when_retry_strategy_ignored(broker: SqlBroker) -> None:
             ),
             max_fetch_interval=1.0,
             min_fetch_interval=0.1,
-            fetch_batch_size=10,
+            fetch_size=10,
             max_not_processed_factor=1.0,
-            flush_interval=0.1,
+            max_flush_interval=0.1,
             release_stuck_interval=10.0,
             release_stuck_timeout=10.0,
             ack_policy=AckPolicy.REJECT_ON_ERROR,
@@ -127,9 +138,9 @@ async def test_warn_when_nack_without_retry_strategy(broker: SqlBroker) -> None:
             retry_strategy=None,
             max_fetch_interval=1.0,
             min_fetch_interval=0.1,
-            fetch_batch_size=10,
+            fetch_size=10,
             max_not_processed_factor=1.0,
-            flush_interval=0.1,
+            max_flush_interval=0.1,
             release_stuck_interval=10.0,
             release_stuck_timeout=10.0,
             ack_policy=AckPolicy.NACK_ON_ERROR,
@@ -141,10 +152,10 @@ async def test_warn_when_nack_without_retry_strategy(broker: SqlBroker) -> None:
     "kwargs",
     (
         {"batch_max_records": 5},
-        {"batch_max_accumulation_timeout_factor": 1.0},
+        {"_batch_max_accumulation_timeout_factor": 1.0},
         {
             "batch_max_records": 5,
-            "batch_max_accumulation_timeout_factor": 1.0,
+            "_batch_max_accumulation_timeout_factor": 1.0,
         },
     ),
 )
@@ -155,7 +166,7 @@ async def test_warn_when_batch_params_with_batch_false(
     with pytest.warns(
         UserWarning,
         match=(
-            "batch_max_records and batch_max_accumulation_timeout_factor "
+            "batch_max_records and _batch_max_accumulation_timeout_factor "
             "are ignored when batch=False"
         ),
     ):
@@ -165,9 +176,9 @@ async def test_warn_when_batch_params_with_batch_false(
             retry_strategy=NoRetryStrategy(),
             max_fetch_interval=1.0,
             min_fetch_interval=0.1,
-            fetch_batch_size=10,
+            fetch_size=10,
             max_not_processed_factor=1.0,
-            flush_interval=0.1,
+            max_flush_interval=0.1,
             release_stuck_interval=10.0,
             release_stuck_timeout=10.0,
             batch=False,
@@ -176,76 +187,95 @@ async def test_warn_when_batch_params_with_batch_false(
 
 
 @pytest.mark.asyncio()
-async def test_fail_when_batch_with_max_workers_gt_1(broker: SqlBroker) -> None:
-    with pytest.raises(SetupError, match="batch=True requires max_workers=1"):
+async def test_fail_when_batch_max_records_gt_fetch_size_times_max_not_processed_factor(
+    broker: SqlBroker,
+) -> None:
+    with pytest.raises(
+        SetupError,
+        match=(
+            "batch_max_records must be less than or equal to "
+            r"fetch_size \* max_not_processed_factor"
+        ),
+    ):
+        broker.subscriber(
+            queues=["test"],
+            max_workers=1,
+            retry_strategy=NoRetryStrategy(),
+            max_fetch_interval=1.0,
+            min_fetch_interval=0.1,
+            fetch_size=10,
+            max_not_processed_factor=0.5,
+            max_flush_interval=0.1,
+            release_stuck_interval=10.0,
+            release_stuck_timeout=10.0,
+            batch=True,
+            batch_max_records=10,
+        )
+
+
+@pytest.mark.asyncio()
+async def test_fail_when_batch_max_records_gt_fetch_size_times_max_not_persisted_factor(
+    broker: SqlBroker,
+) -> None:
+    with pytest.raises(
+        SetupError,
+        match=(
+            "batch_max_records must be less than or equal to "
+            r"fetch_size \* max_not_persisted_factor"
+        ),
+    ):
+        broker.subscriber(
+            queues=["test"],
+            max_workers=1,
+            retry_strategy=NoRetryStrategy(),
+            max_fetch_interval=1.0,
+            min_fetch_interval=0.1,
+            fetch_size=10,
+            max_not_processed_factor=2.0,
+            max_not_persisted_factor=0.5,
+            max_flush_interval=0.1,
+            release_stuck_interval=10.0,
+            release_stuck_timeout=10.0,
+            batch=True,
+            batch_max_records=10,
+        )
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize(
+    ("max_not_processed_factor", "max_not_persisted_factor", "expected"),
+    (
+        (2.0, 2.0, False),
+        (1.5, 2.0, True),
+        (2.0, 1.5, True),
+    ),
+)
+async def test_warn_when_workers_cannot_handle_full_batches_at_once(
+    broker: SqlBroker,
+    max_not_processed_factor: float,
+    max_not_persisted_factor: float,
+    expected: bool,
+) -> None:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
         broker.subscriber(
             queues=["test"],
             max_workers=2,
-            retry_strategy=NoRetryStrategy(),
             max_fetch_interval=1.0,
-            min_fetch_interval=0.1,
-            fetch_batch_size=10,
-            max_not_processed_factor=1.0,
-            flush_interval=0.1,
-            release_stuck_interval=10.0,
-            release_stuck_timeout=10.0,
-            batch=True,
-        )
-
-
-@pytest.mark.asyncio()
-async def test_fail_when_batch_max_records_gt_fetch_batch_size_times_max_not_processed_factor(
-    broker: SqlBroker,
-) -> None:
-    with pytest.raises(
-        SetupError,
-        match=(
-            "batch_max_records must be less than or equal to "
-            r"fetch_batch_size \* max_not_processed_factor"
-        ),
-    ):
-        broker.subscriber(
-            queues=["test"],
-            max_workers=1,
-            retry_strategy=NoRetryStrategy(),
-            max_fetch_interval=1.0,
-            min_fetch_interval=0.1,
-            fetch_batch_size=10,
-            max_not_processed_factor=0.5,
-            flush_interval=0.1,
-            release_stuck_interval=10.0,
-            release_stuck_timeout=10.0,
+            fetch_size=10,
+            max_not_processed_factor=max_not_processed_factor,
+            max_not_persisted_factor=max_not_persisted_factor,
+            max_flush_interval=0.1,
             batch=True,
             batch_max_records=10,
         )
 
-
-@pytest.mark.asyncio()
-async def test_fail_when_batch_max_records_gt_fetch_batch_size_times_max_not_persisted_factor(
-    broker: SqlBroker,
-) -> None:
-    with pytest.raises(
-        SetupError,
-        match=(
-            "batch_max_records must be less than or equal to "
-            r"fetch_batch_size \* max_not_persisted_factor"
-        ),
-    ):
-        broker.subscriber(
-            queues=["test"],
-            max_workers=1,
-            retry_strategy=NoRetryStrategy(),
-            max_fetch_interval=1.0,
-            min_fetch_interval=0.1,
-            fetch_batch_size=10,
-            max_not_processed_factor=2.0,
-            max_not_persisted_factor=0.5,
-            flush_interval=0.1,
-            release_stuck_interval=10.0,
-            release_stuck_timeout=10.0,
-            batch=True,
-            batch_max_records=10,
-        )
+    matched = [
+        warning
+        for warning in caught
+        if "all workers can handle full batches at once" in str(warning.message)
+    ]
+    assert bool(matched) is expected
 
 
 @pytest.mark.asyncio()
@@ -262,10 +292,10 @@ async def test_warn_when_max_not_persisted_factor_lt_max_not_processed_factor(
             retry_strategy=NoRetryStrategy(),
             max_fetch_interval=1.0,
             min_fetch_interval=0.1,
-            fetch_batch_size=10,
+            fetch_size=10,
             max_not_processed_factor=2.0,
             max_not_persisted_factor=1.0,
-            flush_interval=0.1,
+            max_flush_interval=0.1,
             release_stuck_interval=10.0,
             release_stuck_timeout=10.0,
         )
@@ -288,9 +318,9 @@ async def test_fail_when_archiving_without_archive_table(
             retry_strategy=NoRetryStrategy(),
             max_fetch_interval=1.0,
             min_fetch_interval=0.1,
-            fetch_batch_size=10,
+            fetch_size=10,
             max_not_processed_factor=1.0,
-            flush_interval=0.1,
+            max_flush_interval=0.1,
             release_stuck_interval=10.0,
             release_stuck_timeout=10.0,
             retain_in_archive_on_ack=retain_in_archive_on_ack,
@@ -308,9 +338,9 @@ async def test_no_fail_when_archiving_disabled_without_archive_table(
         retry_strategy=NoRetryStrategy(),
         max_fetch_interval=1.0,
         min_fetch_interval=0.1,
-        fetch_batch_size=10,
+        fetch_size=10,
         max_not_processed_factor=1.0,
-        flush_interval=0.1,
+        max_flush_interval=0.1,
         release_stuck_interval=10.0,
         release_stuck_timeout=10.0,
         retain_in_archive_on_ack=False,
@@ -331,8 +361,8 @@ async def test_route_can_disable_archive_without_archive_table(
                 handler,
                 queues=["test"],
                 max_fetch_interval=1.0,
-                fetch_batch_size=10,
-                flush_interval=0.1,
+                fetch_size=10,
+                max_flush_interval=0.1,
                 retain_in_archive_on_ack=False,
                 retain_in_archive_on_reject=False,
             ),
@@ -348,6 +378,23 @@ async def test_route_can_disable_archive_without_archive_table(
 
 
 @pytest.mark.asyncio()
+async def test_fail_on_start_when_router_subscriber_archives_without_archive_table(
+    broker_without_archive: SqlBroker,
+) -> None:
+    router = SqlBrokerRouter()
+    subscriber = router.subscriber(
+        queues=["test"],
+        max_fetch_interval=1.0,
+        fetch_size=10,
+        max_flush_interval=0.1,
+    )
+    broker_without_archive.include_router(router)
+
+    with pytest.raises(SetupError, match="require an archive table"):
+        await subscriber.start()
+
+
+@pytest.mark.asyncio()
 async def test_warn_when_ack_first_used(broker: SqlBroker) -> None:
     with pytest.warns(
         UserWarning,
@@ -359,9 +406,9 @@ async def test_warn_when_ack_first_used(broker: SqlBroker) -> None:
             retry_strategy=NoRetryStrategy(),
             max_fetch_interval=1.0,
             min_fetch_interval=0.1,
-            fetch_batch_size=10,
+            fetch_size=10,
             max_not_processed_factor=1.0,
-            flush_interval=0.1,
+            max_flush_interval=0.1,
             release_stuck_interval=10.0,
             release_stuck_timeout=10.0,
             ack_policy=AckPolicy.ACK_FIRST,
@@ -380,3 +427,111 @@ async def test_fail_on_unsupported_schema_version() -> None:
 
     with pytest.raises(SetupError, match="Unsupported SqlBroker schema version"):
         await broker.connect()
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize(
+    ("min_fetch_interval", "min_flush_interval", "expected"),
+    (
+        (None, 0, None),
+        (0, 0, None),
+        (0.1, 0, "nonzero min_fetch_interval might degrade performance"),
+        (None, 0.1, "nonzero min_flush_interval might degrade performance"),
+        (
+            0.1,
+            0.1,
+            "nonzero min_fetch_interval and min_flush_interval might degrade performance",
+        ),
+    ),
+)
+async def test_warn_nonzero_min_intervals(
+    broker: SqlBroker,
+    min_fetch_interval: float | None,
+    min_flush_interval: float,
+    expected: str | None,
+) -> None:
+    if expected is None:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            broker.subscriber(
+                queues=["test"],
+                max_fetch_interval=1.0,
+                min_fetch_interval=min_fetch_interval,
+                fetch_size=10,
+                max_flush_interval=0.1,
+                min_flush_interval=min_flush_interval,
+            )
+        assert caught == []
+        return
+
+    with pytest.warns(UserWarning, match=expected):
+        broker.subscriber(
+            queues=["test"],
+            max_fetch_interval=1.0,
+            min_fetch_interval=min_fetch_interval,
+            fetch_size=10,
+            max_flush_interval=0.1,
+            min_flush_interval=min_flush_interval,
+        )
+
+
+@pytest.mark.asyncio()
+async def test_fail_when_notify_without_postgresql() -> None:
+    broker = SqlBroker(
+        engine=create_async_engine("sqlite+aiosqlite:///:memory:"),
+        notify=SqlBrokerNotifyConfig(),
+    )
+
+    with pytest.raises(SetupError, match="only supported for PostgreSQL"):
+        await broker.connect()
+
+
+@pytest.mark.asyncio()
+async def test_fail_when_listening_without_asyncpg() -> None:
+    broker = SqlBroker(
+        engine=create_async_engine("postgresql+asyncpg://user@localhost/database"),
+        validate_schema_on_start=False,
+        notify=SqlBrokerNotifyConfig(listen_dsn="sqlite+aiosqlite:///:memory:"),
+    )
+
+    with pytest.raises(SetupError, match="asyncpg"):
+        await broker.connect()
+
+
+@pytest.mark.asyncio()
+async def test_fail_when_notifications_max_fetch_interval_is_not_positive(
+    broker: SqlBroker,
+) -> None:
+    with pytest.raises(SetupError, match="notifications_max_fetch_interval"):
+        broker.subscriber(
+            queues=["test"],
+            max_fetch_interval=1.0,
+            notifications_max_fetch_interval=0,
+            fetch_size=10,
+            max_flush_interval=0.1,
+        )
+
+
+@pytest.mark.asyncio()
+async def test_warn_nonzero_min_fetch_interval_when_listening() -> None:
+    broker = SqlBroker(
+        engine=create_async_engine("sqlite+aiosqlite:///:memory:"),
+        notify=SqlBrokerNotifyConfig(),
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        broker.subscriber(
+            queues=["test"],
+            max_fetch_interval=1.0,
+            min_fetch_interval=0.1,
+            fetch_size=10,
+            max_flush_interval=0.1,
+        )
+
+    assert [str(warning.message) for warning in caught] == [
+        (
+            "Be aware that nonzero min_fetch_interval delays fetches after full "
+            "fetches and after notifications, trading latency for fewer fetches."
+        )
+    ]

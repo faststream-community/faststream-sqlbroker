@@ -34,8 +34,8 @@ publisher_kafka = broker_kafka.publisher("kafka_topic")
 @broker_sqlbroker.subscriber(
     queues=["sqlbroker_queue"],
     max_fetch_interval=1,
-    fetch_batch_size=10,
-    flush_interval=3,
+    fetch_size=10,
+    max_flush_interval=3,
 )
 async def handle_msg(
     msg_body: dict,

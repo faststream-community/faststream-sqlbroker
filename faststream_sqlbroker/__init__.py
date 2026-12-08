@@ -3,6 +3,7 @@ from .sqlbroker import (
     SqlBrokerBatchMessage,
     SqlBrokerCompetingConsumersSchemaVersion,
     SqlBrokerMessage,
+    SqlBrokerNotifyConfig,
     SqlBrokerPublishCommand,
     SqlBrokerPublishMessage,
     SqlBrokerPublisher,
@@ -10,7 +11,6 @@ from .sqlbroker import (
     SqlBrokerRoute,
     SqlBrokerRouter,
     SqlBrokerSchemaConfig,
-    SqlBrokerSchemaType,
     SqlBrokerSchemaVariant,
     TestApp,
 )
@@ -38,6 +38,7 @@ __all__ = (
     "SqlBrokerBatchMessage",
     "SqlBrokerCompetingConsumersSchemaVersion",
     "SqlBrokerMessage",
+    "SqlBrokerNotifyConfig",
     "SqlBrokerPublishCommand",
     "SqlBrokerPublishMessage",
     "SqlBrokerPublisher",
@@ -45,7 +46,6 @@ __all__ = (
     "SqlBrokerRoute",
     "SqlBrokerRouter",
     "SqlBrokerSchemaConfig",
-    "SqlBrokerSchemaType",
     "SqlBrokerSchemaVariant",
     "TestApp",
 )

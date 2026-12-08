@@ -10,11 +10,11 @@ authors = [
     { name = "Arseniy Popov", email = "arseniypopov@gmail.com" },
 ]
 requires-python = ">=3.10"
-version = "0.1.0a11"
+version = "0.1.0a12"
 
 dependencies = [
-    "faststream>=0.7.0rc1",
-    "sqlalchemy>=2.0.44",
+    "faststream>=0.7.5",
+    "sqlalchemy[asyncio]>=2.0.44",
 ]
 
 [project.optional-dependencies]
@@ -52,6 +52,7 @@ test = [
     "cryptography>=43.0.0",
     "prometheus-client>=0.20",
     "typer>=0.12.1",
+    "alembic>=1.13",
 ]
 
 docs = [

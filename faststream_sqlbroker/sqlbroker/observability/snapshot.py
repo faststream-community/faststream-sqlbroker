@@ -5,15 +5,13 @@ from typing import Any
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from faststream_sqlbroker.sqlbroker import _schema
 from faststream_sqlbroker.sqlbroker.message import SqlBrokerMessageState
 from faststream_sqlbroker.sqlbroker.observability.queries import (
     archived_message_state_summary_query,
     message_state_summary_query,
 )
-from faststream_sqlbroker.sqlbroker.schema import (
-    SqlBrokerSchemaDefinition,
-    SqlBrokerSchemaType,
-)
+from faststream_sqlbroker.sqlbroker.schema import SqlBrokerSchemaConfig
 
 
 @dataclass(frozen=True)
@@ -70,14 +68,25 @@ def state_snapshot_from_rows(
 async def load_state_snapshot(
     connection: AsyncConnection,
     *,
-    schema: SqlBrokerSchemaDefinition,
+    schema: SqlBrokerSchemaConfig,
     queues: tuple[str, ...] | None = None,
 ) -> SqlBrokerStateSnapshot:
-    table = schema.tables[SqlBrokerSchemaType.MESSAGE]
+    return await _load_state_snapshot(
+        connection, schema=_schema.define_sqlbroker_schema(config=schema), queues=queues
+    )
+
+
+async def _load_state_snapshot(
+    connection: AsyncConnection,
+    *,
+    schema: _schema.SqlBrokerSchemaDefinition,
+    queues: tuple[str, ...] | None = None,
+) -> SqlBrokerStateSnapshot:
+    table = schema.tables[_schema.SqlBrokerSchemaType.MESSAGE]
     result = await connection.execute(message_state_summary_query(table, queues=queues))
     snapshot = state_snapshot_from_rows(list(result.mappings()))
 
-    archive_table = schema.get_table(SqlBrokerSchemaType.MESSAGE_ARCHIVE)
+    archive_table = schema.get_table(_schema.SqlBrokerSchemaType.MESSAGE_ARCHIVE)
     if archive_table is None:
         return snapshot
 

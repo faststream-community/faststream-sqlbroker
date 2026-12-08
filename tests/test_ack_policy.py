@@ -17,7 +17,7 @@ from faststream_sqlbroker.sqlbroker.annotations import (
 from faststream_sqlbroker.sqlbroker.message import SqlBrokerMessageState
 from faststream_sqlbroker.sqlbroker.retry import ConstantRetryStrategy
 from tests.basic import SqlBrokerTestcaseConfig
-from tests.helpers import as_datetime
+from tests.helpers import as_datetime, wait_for_message_count
 
 
 @pytest.mark.connected()
@@ -41,9 +41,9 @@ class TestConsumeAckPolicy(SqlBrokerTestcaseConfig):
             ),
             max_fetch_interval=10,
             min_fetch_interval=10,
-            fetch_batch_size=5,
+            fetch_size=5,
             max_not_processed_factor=1,
-            flush_interval=0.1,
+            max_flush_interval=0.1,
             release_stuck_interval=10,
             release_stuck_timeout=10,
             max_deliveries=20,
@@ -62,7 +62,7 @@ class TestConsumeAckPolicy(SqlBrokerTestcaseConfig):
         result = result.mappings().one()
         assert result["queue"] == "default1"
         assert json.loads(result["payload"]) == {"message": "hello1"}
-        assert result["state"] == SqlBrokerMessageState.RETRYABLE.name
+        assert result["state"] == SqlBrokerMessageState.NACKED.name
         assert result["attempts_count"] == 1
         assert result["deliveries_count"] == 1
         assert as_datetime(result["created_at"]) < datetime.now(tz=timezone.utc).replace(
@@ -99,9 +99,9 @@ class TestConsumeAckPolicy(SqlBrokerTestcaseConfig):
             ),
             max_fetch_interval=10,
             min_fetch_interval=10,
-            fetch_batch_size=5,
+            fetch_size=5,
             max_not_processed_factor=1,
-            flush_interval=0.1,
+            max_flush_interval=0.1,
             release_stuck_interval=10,
             release_stuck_timeout=10,
             max_deliveries=20,
@@ -120,7 +120,7 @@ class TestConsumeAckPolicy(SqlBrokerTestcaseConfig):
         result = result.mappings().one()
         assert result["queue"] == "default1"
         assert json.loads(result["payload"]) == {"message": "hello1"}
-        assert result["state"] == SqlBrokerMessageState.FAILED.name
+        assert result["state"] == SqlBrokerMessageState.REJECTED.name
         assert result["attempts_count"] == 1
         assert result["deliveries_count"] == 1
         assert as_datetime(result["created_at"]) < datetime.now(tz=timezone.utc).replace(
@@ -159,9 +159,9 @@ class TestConsumeAckPolicy(SqlBrokerTestcaseConfig):
             retry_strategy=None,
             max_fetch_interval=10,
             min_fetch_interval=10,
-            fetch_batch_size=5,
+            fetch_size=5,
             max_not_processed_factor=1,
-            flush_interval=0.1,
+            max_flush_interval=0.1,
             release_stuck_interval=10,
             release_stuck_timeout=10,
             max_deliveries=20,
@@ -180,7 +180,7 @@ class TestConsumeAckPolicy(SqlBrokerTestcaseConfig):
         result = result.mappings().one()
         assert result["queue"] == "default1"
         assert json.loads(result["payload"]) == {"message": "hello1"}
-        assert result["state"] == SqlBrokerMessageState.COMPLETED.name
+        assert result["state"] == SqlBrokerMessageState.ACKED.name
         assert result["attempts_count"] == 1
         assert result["deliveries_count"] == 1
         assert as_datetime(result["created_at"]) < datetime.now(tz=timezone.utc).replace(
@@ -219,9 +219,9 @@ class TestConsumeAckPolicy(SqlBrokerTestcaseConfig):
             ),
             max_fetch_interval=10,
             min_fetch_interval=10,
-            fetch_batch_size=5,
+            fetch_size=5,
             max_not_processed_factor=1,
-            flush_interval=0.1,
+            max_flush_interval=0.1,
             release_stuck_interval=10,
             release_stuck_timeout=10,
             max_deliveries=20,
@@ -241,7 +241,7 @@ class TestConsumeAckPolicy(SqlBrokerTestcaseConfig):
         result = result.mappings().one()
         assert result["queue"] == "default1"
         assert json.loads(result["payload"]) == {"message": "hello1"}
-        assert result["state"] == SqlBrokerMessageState.COMPLETED.name
+        assert result["state"] == SqlBrokerMessageState.ACKED.name
         assert result["attempts_count"] == 1
         assert result["deliveries_count"] == 1
         assert as_datetime(result["created_at"]) < datetime.now(tz=timezone.utc).replace(
@@ -280,9 +280,9 @@ class TestConsumeAckPolicy(SqlBrokerTestcaseConfig):
             ),
             max_fetch_interval=10,
             min_fetch_interval=10,
-            fetch_batch_size=5,
+            fetch_size=5,
             max_not_processed_factor=1,
-            flush_interval=0.1,
+            max_flush_interval=0.1,
             release_stuck_interval=10,
             release_stuck_timeout=10,
             max_deliveries=20,
@@ -302,7 +302,7 @@ class TestConsumeAckPolicy(SqlBrokerTestcaseConfig):
         result = result.mappings().one()
         assert result["queue"] == "default1"
         assert json.loads(result["payload"]) == {"message": "hello1"}
-        assert result["state"] == SqlBrokerMessageState.COMPLETED.name
+        assert result["state"] == SqlBrokerMessageState.ACKED.name
         assert result["attempts_count"] == 1
         assert result["deliveries_count"] == 1
         assert as_datetime(result["created_at"]) < datetime.now(tz=timezone.utc).replace(
@@ -341,9 +341,9 @@ class TestConsumeAckPolicy(SqlBrokerTestcaseConfig):
                 ),
                 max_fetch_interval=10,
                 min_fetch_interval=10,
-                fetch_batch_size=5,
+                fetch_size=5,
                 max_not_processed_factor=1,
-                flush_interval=0.1,
+                max_flush_interval=0.1,
                 release_stuck_interval=10,
                 release_stuck_timeout=10,
                 max_deliveries=20,
@@ -366,17 +366,16 @@ class TestConsumeAckPolicy(SqlBrokerTestcaseConfig):
             result = result.mappings().one()
             assert result["queue"] == "default1"
             assert json.loads(result["payload"]) == {"message": "hello1"}
-            assert result["state"] == SqlBrokerMessageState.FAILED.name
+            assert result["state"] == SqlBrokerMessageState.REJECTED.name
 
     @pytest.mark.asyncio()
     async def test_consume_manual_nack_respects_policy(
         self,
         engine: AsyncEngine,
         recreate_tables: None,
-        event: asyncio.Event,
     ) -> None:
         async with self.get_broker(engine=engine) as broker:
-            attempted = []
+            attempts = 0
 
             @broker.subscriber(
                 queues=["default1"],
@@ -386,25 +385,25 @@ class TestConsumeAckPolicy(SqlBrokerTestcaseConfig):
                 ),
                 max_fetch_interval=0.01,
                 min_fetch_interval=0,
-                fetch_batch_size=5,
+                fetch_size=5,
                 max_not_processed_factor=1,
-                flush_interval=0.1,
+                max_flush_interval=0.1,
                 release_stuck_interval=10,
                 release_stuck_timeout=10,
                 max_deliveries=20,
                 ack_policy=AckPolicy.NACK_ON_ERROR,
             )
-            async def handler(msg: Any) -> None:
-                nonlocal attempted
-                attempted.append(msg)
+            async def handler(msg: SqlBrokerMessageAnnotation) -> None:
+                nonlocal attempts
                 await msg.nack()
+                attempts += 1
 
             await broker.publish({"message": "hello1"}, queue="default1")
             await broker.start()
 
-            await asyncio.sleep(0.5)
+            await wait_for_message_count(engine, count=0)
 
-            assert len(attempted) == 3
+            assert attempts == 3
 
             async with engine.begin() as conn:
                 result = await conn.execute(text("SELECT * FROM message_archive;"))
@@ -412,7 +411,7 @@ class TestConsumeAckPolicy(SqlBrokerTestcaseConfig):
             result = result.mappings().one()
             assert result["queue"] == "default1"
             assert json.loads(result["payload"]) == {"message": "hello1"}
-            assert result["state"] == SqlBrokerMessageState.FAILED.name
+            assert result["state"] == SqlBrokerMessageState.REJECTED.name
             assert result["attempts_count"] == 3
             assert result["deliveries_count"] == 3
 

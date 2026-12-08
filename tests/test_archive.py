@@ -30,7 +30,7 @@ async def test_archive_on_conflict_do_nothing(
         queue="default1",
         headers={},
         payload=b"payload",
-        state=SqlBrokerMessageState.COMPLETED,
+        state=SqlBrokerMessageState.ACKED,
         attempts_count=2,
         deliveries_count=1,
         created_at=now,

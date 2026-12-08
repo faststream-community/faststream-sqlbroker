@@ -1,8 +1,10 @@
 import datetime
 import json
+from unittest.mock import ANY
 
 import pytest
 from sqlalchemy import event, text
+from sqlalchemy.engine.interfaces import CacheStats
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from faststream_sqlbroker.sqlbroker import SqlBroker, SqlBrokerPublishMessage
@@ -283,6 +285,26 @@ class TestPublishBatch(SqlBrokerTestcaseConfig):
             assert result.scalar() == 4
 
     @pytest.mark.asyncio()
+    async def test_publish_batch_reuses_compiled_statement(
+        self, engine: AsyncEngine, broker: SqlBroker, mode: str
+    ) -> None:
+        cache_stats: list[CacheStats] = []
+
+        def _capture(conn, cursor, statement, parameters, context, executemany) -> None:
+            if statement.lstrip().upper().startswith("INSERT INTO MESSAGE"):
+                cache_stats.append(context.cache_hit)
+
+        event.listen(engine.sync_engine, "before_cursor_execute", _capture)
+        try:
+            await _do_publish_batch(broker, mode, b"a", b"b")
+            await _do_publish_batch(broker, mode, b"c", b"d", b"e")
+            await _do_publish_batch(broker, mode, b"f", b"g", b"h", b"i")
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", _capture)
+
+        assert cache_stats[1:] == [CacheStats.CACHE_HIT] * 2
+
+    @pytest.mark.asyncio()
     async def test_publish_batch_empty_is_noop(
         self, engine: AsyncEngine, broker: SqlBroker, mode: str
     ) -> None:
@@ -314,9 +336,10 @@ class TestPublishBatch(SqlBrokerTestcaseConfig):
         ]
         assert headers[0] == {
             "content-type": "application/json",
+            "correlation_id": ANY,
             "x-custom": "value",
         }
-        assert headers[1] == {"x-custom": "value"}
+        assert headers[1] == {"correlation_id": ANY, "x-custom": "value"}
 
     @pytest.mark.asyncio()
     async def test_publish_batch_uses_per_message_args(
@@ -402,6 +425,7 @@ class TestPublishBatch(SqlBrokerTestcaseConfig):
             },
             {
                 "content-type": "application/json",
+                "correlation_id": ANY,
                 "x-default": "value",
                 "x-shared": "default",
             },

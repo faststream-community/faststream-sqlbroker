@@ -12,13 +12,13 @@ from sqlalchemy import insert
 from sqlalchemy.ext.asyncio import AsyncEngine
 from typer.testing import CliRunner
 
-from faststream_sqlbroker.sqlbroker.message import SqlBrokerMessageState
-from faststream_sqlbroker.sqlbroker.observability import cli as cli_module
-from faststream_sqlbroker.sqlbroker.schema import (
-    SqlBrokerSchemaConfig,
+from faststream_sqlbroker.sqlbroker._schema import (
     SqlBrokerSchemaType,
     define_sqlbroker_schema,
 )
+from faststream_sqlbroker.sqlbroker.message import SqlBrokerMessageState
+from faststream_sqlbroker.sqlbroker.observability import cli as cli_module
+from faststream_sqlbroker.sqlbroker.schema import SqlBrokerSchemaConfig
 
 runner = CliRunner()
 
@@ -143,7 +143,7 @@ async def test_cli_serves_real_metrics_over_http_and_shuts_down_gracefully(
             {
                 "queue": "orders",
                 "payload": b"1",
-                "state": SqlBrokerMessageState.PENDING,
+                "state": SqlBrokerMessageState.PUBLISHED,
                 "created_at": now,
                 "next_attempt_at": now,
                 "attempts_count": 0,
@@ -170,7 +170,7 @@ async def test_cli_serves_real_metrics_over_http_and_shuts_down_gracefully(
         stderr=asyncio.subprocess.STDOUT,
     )
     try:
-        expected = 'sqlbroker_messages{queue="orders",state="pending"} 1.0'
+        expected = 'sqlbroker_messages{queue="orders",state="published"} 1.0'
         body = await _wait_for_metrics(
             f"http://127.0.0.1:{port}/metrics", timeout=10, expected=expected
         )

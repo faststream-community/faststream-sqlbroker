@@ -7,12 +7,10 @@ from typing import TYPE_CHECKING
 
 from prometheus_client import CollectorRegistry
 
+from faststream_sqlbroker.sqlbroker import _schema
 from faststream_sqlbroker.sqlbroker.observability.metrics import SqlBrokerStateMetrics
-from faststream_sqlbroker.sqlbroker.observability.snapshot import load_state_snapshot
-from faststream_sqlbroker.sqlbroker.schema import (
-    SqlBrokerSchemaConfig,
-    define_sqlbroker_schema,
-)
+from faststream_sqlbroker.sqlbroker.observability.snapshot import _load_state_snapshot
+from faststream_sqlbroker.sqlbroker.schema import SqlBrokerSchemaConfig
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncEngine
@@ -43,7 +41,9 @@ class SqlBrokerStateSampler:
         logger: logging.Logger | None = None,
     ) -> None:
         self._engine = engine
-        self._schema = define_sqlbroker_schema(config=schema or SqlBrokerSchemaConfig())
+        self._schema = _schema.define_sqlbroker_schema(
+            config=schema or SqlBrokerSchemaConfig()
+        )
         self._interval = config.interval
         self._queues = tuple(config.queues) if config.queues is not None else None
         self._metrics = SqlBrokerStateMetrics(
@@ -60,7 +60,7 @@ class SqlBrokerStateSampler:
 
     async def collect(self) -> None:
         async with self._engine.connect() as connection:
-            snapshot = await load_state_snapshot(
+            snapshot = await _load_state_snapshot(
                 connection,
                 schema=self._schema,
                 queues=self._queues,

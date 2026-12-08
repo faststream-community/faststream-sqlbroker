@@ -26,6 +26,7 @@ class SqlBrokerParser:
             headers=message.headers,
             content_type=message.headers.get("content-type"),
             correlation_id=message.headers.get("correlation_id"),
+            message_id=str(message.id),
         )
 
     async def parse_batch(

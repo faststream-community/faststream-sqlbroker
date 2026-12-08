@@ -18,8 +18,8 @@ app = FastStream(broker)
         max_total_delay_seconds=None,
     ),
     max_fetch_interval=1.0,
-    fetch_batch_size=10,
-    flush_interval=1.0,
+    fetch_size=10,
+    max_flush_interval=1.0,
 )
 async def automatic_handler(msg: str) -> None:
     print(msg)
@@ -29,8 +29,8 @@ async def automatic_handler(msg: str) -> None:
     queues=["my_queue"],
     ack_policy=AckPolicy.MANUAL,
     max_fetch_interval=1.0,
-    fetch_batch_size=10,
-    flush_interval=1.0,
+    fetch_size=10,
+    max_flush_interval=1.0,
 )
 async def manual_handler(msg: SqlBrokerMessage, body: str) -> None:
     await msg.ack()

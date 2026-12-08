@@ -3,6 +3,7 @@ from faststream._internal.testing.app import TestApp
 try:
     from .annotations import SqlBrokerBatchMessage, SqlBrokerMessage
     from .broker import SqlBroker, SqlBrokerPublisher, SqlBrokerRoute, SqlBrokerRouter
+    from .notify import SqlBrokerNotifyConfig
     from .response import (
         SqlBrokerPublishCommand,
         SqlBrokerPublishMessage,
@@ -11,7 +12,6 @@ try:
     from .schema import (
         SqlBrokerCompetingConsumersSchemaVersion,
         SqlBrokerSchemaConfig,
-        SqlBrokerSchemaType,
         SqlBrokerSchemaVariant,
     )
 
@@ -28,6 +28,7 @@ __all__ = (
     "SqlBrokerBatchMessage",
     "SqlBrokerCompetingConsumersSchemaVersion",
     "SqlBrokerMessage",
+    "SqlBrokerNotifyConfig",
     "SqlBrokerPublishCommand",
     "SqlBrokerPublishMessage",
     "SqlBrokerPublisher",
@@ -35,7 +36,6 @@ __all__ = (
     "SqlBrokerRoute",
     "SqlBrokerRouter",
     "SqlBrokerSchemaConfig",
-    "SqlBrokerSchemaType",
     "SqlBrokerSchemaVariant",
     "TestApp",
 )

@@ -119,7 +119,6 @@ markdown_extensions:
 
 nav:
   - Tutorial: sqlbroker/tutorial.md
-  - Design and Features: sqlbroker/design.md
 
 # index.md is a redirect to the tutorial (the default landing page); keep it
 # out of the nav without tripping the strict "not in nav" check.

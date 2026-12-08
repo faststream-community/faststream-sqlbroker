@@ -13,19 +13,19 @@ if TYPE_CHECKING:
 
 
 class SqlBrokerMessageState(str, enum.Enum):
-    """The message starts out as PENDING. When it is acquired by a worker, it is marked as
-    PROCESSING. After being acquired, depending on processing result, AckPolicy, retry
+    """The message starts out as PUBLISHED. When it is acquired by a worker, it is marked as
+    FETCHED. After being acquired, depending on processing result, AckPolicy, retry
     strategy, and presence of manual acknowledgement, the message can be marked as
-    COMPLETED, FAILED, or RETRYABLE prior to or after a processing attempt. A message
-    that is COMPLETED or FAILED is archived and will not be processed again. A RETRYABLE
+    ACKED, REJECTED, or NACKED prior to or after a processing attempt. A message
+    that is ACKED or REJECTED is archived and will not be processed again. A NACKED
     message might be retried.
     """
 
-    PENDING = "pending"
-    PROCESSING = "processing"
-    COMPLETED = "completed"
-    FAILED = "failed"
-    RETRYABLE = "retryable"
+    PUBLISHED = "published"
+    FETCHED = "fetched"
+    ACKED = "acked"
+    REJECTED = "rejected"
+    NACKED = "nacked"
 
 
 class SqlBrokerInnerMessage:
@@ -44,6 +44,7 @@ class SqlBrokerInnerMessage:
         last_attempt_at: datetime | None,
         acquired_at: datetime | None,
         retry_strategy: RetryStrategyProto | None = None,
+        logger: "LoggerProto | None" = None,
     ) -> None:
         self.id = id
         self.queue = queue
@@ -59,6 +60,7 @@ class SqlBrokerInnerMessage:
         self.acquired_at = acquired_at
 
         self.retry_strategy = retry_strategy
+        self.logger = logger
 
         self._state_set = False
 
@@ -75,7 +77,6 @@ class SqlBrokerInnerMessage:
         self._requeue_from_fetched()
 
     def requeue_from_attempted(self) -> None:
-        # TODO: https://github.com/ag2ai/faststream/issues/3000
         self._requeue_from_attempted()
 
     def _update_state_if_not_set(
@@ -89,44 +90,55 @@ class SqlBrokerInnerMessage:
         update_method()
 
     def _ack(self) -> None:
-        self.state = SqlBrokerMessageState.COMPLETED
+        self.state = SqlBrokerMessageState.ACKED
         self._state_set = True
         self.acquired_at = None
 
     def _nack(self) -> None:
-        if self.retry_strategy is None or not (
-            next_attempt_at := self.retry_strategy.get_next_attempt_at(
-                first_attempt_at=cast("datetime", self.first_attempt_at),
-                last_attempt_at=cast("datetime", self.last_attempt_at),
-                attempts_count=self.attempts_count,
-            )
-        ):
+        if (next_attempt_at := self._get_next_attempt_at()) is None:
             self._reject()
         else:
-            self.state = SqlBrokerMessageState.RETRYABLE
+            self.state = SqlBrokerMessageState.NACKED
             self._state_set = True
             self.next_attempt_at = next_attempt_at
             self.acquired_at = None
 
     def _reject(self) -> None:
-        self.state = SqlBrokerMessageState.FAILED
+        self.state = SqlBrokerMessageState.REJECTED
         self._state_set = True
         self.acquired_at = None
 
     def _requeue_from_fetched(self) -> None:
-        self.state = SqlBrokerMessageState.PENDING
+        self.state = SqlBrokerMessageState.PUBLISHED
         self._state_set = True
         self.deliveries_count -= 1
         self.acquired_at = None
 
     def _requeue_from_attempted(self) -> None:
-        self.state = SqlBrokerMessageState.PENDING
+        if not self._state_set:
+            self.state = SqlBrokerMessageState.PUBLISHED
         self._state_set = True
-        self.attempts_count -= 1  # TODO: faststream/issues/3000
-        self.next_attempt_at = datetime.now(tz=timezone.utc).replace(
-            tzinfo=None
-        )  # TODO: faststream/issues/3000
         self.acquired_at = None
+
+    def _get_next_attempt_at(self) -> datetime | None:
+        if self.retry_strategy is None:
+            return None
+
+        try:
+            return self.retry_strategy.get_next_attempt_at(
+                first_attempt_at=cast("datetime", self.first_attempt_at),
+                last_attempt_at=cast("datetime", self.last_attempt_at),
+                attempts_count=self.attempts_count,
+            )
+        except Exception as exc:
+            if self.logger:
+                self.logger.log(
+                    logging.ERROR,
+                    f"Retry strategy failed to compute the next attempt time for "
+                    f"message {self} and the message was rejected.",
+                    exc_info=exc,
+                )
+            return None
 
     def _record_attempt(self) -> None:
         self.attempts_count += 1
